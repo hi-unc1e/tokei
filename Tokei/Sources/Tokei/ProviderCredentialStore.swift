@@ -220,7 +220,7 @@ enum ProviderCredentialStore {
 
     /// 禁用的提供方不得读取或导出其已保存的凭据（上游 c8b10a8 的门禁，
     /// 合并时对 sub2api/zai/minimax 三支被 -X ours 覆盖丢失，此处补回）。
-    private static func collectOverrides() -> [String: String] {
+    private static func collectOverrides(includeOpenCodeGo: Bool = true) -> [String: String] {
         var result: [String: String] = [:]
         if providerQuotaEnabled("sub2api"), let token = token(for: .sub2api) {
             result["SUB2API_API_KEY"] = token
@@ -245,7 +245,11 @@ enum ProviderCredentialStore {
         return result
     }
 
-    static func environmentOverrides() -> [String: String] {
+    static var openCodeGoQuotaEnabled: Bool {
+        providerQuotaEnabled(ProviderSecret.openCodeGo.rawValue)
+    }
+
+    static func environmentOverrides(includeOpenCodeGo: Bool = true) -> [String: String] {
         // TOKEI_*_QUOTA 环境变量存在时（测试/显式覆盖），同步计算且不经缓存，
         // 保证启用状态翻转立即生效；生产路径走异步 + TTL 缓存，避免反复触碰钥匙串。
         let environment = ProcessInfo.processInfo.environment
@@ -253,7 +257,7 @@ enum ProviderCredentialStore {
             environment["TOKEI_\($0.uppercased())_QUOTA"] != nil
         }
         if hasEnvOverride {
-            return collectOverrides()
+            return collectOverrides(includeOpenCodeGo: includeOpenCodeGo)
         }
         if let cached = cachedOverrides() { return cached }
         overridesLookupGate.lock()
@@ -271,7 +275,7 @@ enum ProviderCredentialStore {
                 overridesLookupInFlight = false
                 overridesLookupGate.unlock()
             }
-            let result = collectOverrides()
+            let result = collectOverrides(includeOpenCodeGo: includeOpenCodeGo)
             storeOverridesCache(result)
             semaphore.signal()
         }
