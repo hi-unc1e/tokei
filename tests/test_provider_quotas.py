@@ -5,7 +5,8 @@ import sqlite3
 import tempfile
 import threading
 import unittest
-from datetime import datetime, timedelta
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -57,6 +58,7 @@ class ProviderQuotaTests(unittest.TestCase):
             self.assertFalse(USAGE._provider_quota_enabled("zed"))
             self.assertFalse(USAGE._provider_quota_enabled("sub2api"))
             self.assertFalse(USAGE._provider_quota_enabled("zai"))
+            self.assertFalse(USAGE._provider_quota_enabled("opencode_go"))
             self.assertTrue(USAGE._provider_quota_enabled("antigravity"))
 
             Path(tmp, "config.json").write_text(
@@ -64,6 +66,186 @@ class ProviderQuotaTests(unittest.TestCase):
             self.assertTrue(USAGE._provider_quota_enabled("cursor"))
             with mock.patch.dict(USAGE.os.environ, {"TOKEI_CURSOR_QUOTA": "0"}):
                 self.assertFalse(USAGE._provider_quota_enabled("cursor"))
+
+    def test_opencode_go_credentials_require_opt_in(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {}, clear=True), \
+             mock.patch.object(USAGE, "_opencode_go_key") as key, \
+             mock.patch.object(USAGE, "_opencode_go_usage_request") as request:
+            self.isolate_cache(Path(tmp))
+            config = Path(tmp, "config.json")
+            config.write_text('{"opencode_go_quota_enabled":"false"}', encoding="utf-8")
+            self.assertEqual(USAGE.scan_opencode_go_quota(), {})
+            key.assert_not_called()
+            config.write_text('{"opencode_go_quota_enabled":true}', encoding="utf-8")
+            key.return_value = None
+            self.assertEqual(USAGE.scan_opencode_go_quota()["status"], "missing_key")
+            key.return_value = "fixture-key\r\nInvalid header"
+            self.assertEqual(USAGE.scan_opencode_go_quota()["status"], "invalid_key")
+            request.assert_not_called()
+
+    def test_opencode_go_uses_only_the_active_local_go_key_or_manual_override(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {}, clear=True), \
+             mock.patch.object(USAGE, "_opencode_data_dirs", return_value=[tmp]), \
+             mock.patch.object(USAGE, "_opencode_db_paths", return_value=[]), \
+             mock.patch.object(USAGE, "_PIPED_PROVIDER_KEYS", {}):
+            auth = Path(tmp, "auth.json")
+            v1 = {"opencode": {"type": "api", "key": "other-provider"}}
+            auth.write_text(json.dumps(v1), encoding="utf-8")
+            self.assertFalse(USAGE._opencode_go_key())
+            v1["opencode-go"] = {"type": "api", "key": "legacy-fixture"}
+            auth.write_text(json.dumps(v1), encoding="utf-8")
+            self.assertEqual(USAGE._opencode_go_key(), "legacy-fixture")
+
+            db = Path(tmp, "custom-opencode.db")
+            with closing(sqlite3.connect(db)) as connection, connection:
+                connection.execute("CREATE TABLE credential (id TEXT, integration_id TEXT, "
+                                   "value TEXT, active INTEGER, time_created INTEGER)")
+                connection.executemany("INSERT INTO credential VALUES (?, ?, ?, ?, ?)", [
+                    ("one", "opencode-go", '{"type":"key","key":"active-fixture"}', 1, 1),
+                    ("two", "opencode-go", '{"type":"key","key":"inactive-fixture"}', 0, 2),
+                    ("three", "opencode", '{"type":"key","key":"unrelated-fixture"}', 1, 3),
+                ])
+            original_db = db.read_bytes()
+            with mock.patch.dict(os.environ, {"OPENCODE_DB": db.name}):
+                self.assertEqual(USAGE._opencode_go_key(), "active-fixture")
+                self.assertEqual(db.read_bytes(), original_db)
+                with mock.patch.object(USAGE, "_PIPED_PROVIDER_KEYS", {
+                        "TOKEI_OPENCODE_GO_API_KEY": "manual-fixture"}):
+                    self.assertEqual(USAGE._opencode_go_key(), "manual-fixture")
+                with closing(sqlite3.connect(db)) as connection, connection:
+                    connection.execute("DELETE FROM credential WHERE integration_id = 'opencode-go'")
+                self.assertFalse(USAGE._opencode_go_key())
+
+    def test_opencode_go_uses_official_used_percent_and_reset(self):
+        payload = {"usage": {
+            "monthly": {"percent": 0, "resetsAt": "2026-12-01T00:00:00.000Z"},
+            "rolling": {"percent": 30, "resetsAt": "2026-11-21T23:00:00+08:00"},
+            "weekly": {"percent": 100, "status": "rate-limited", "resetsAt": "2026-11-23T00:00:00Z"},
+            "unknown": {"percent": 10, "resetsAt": "2026-12-01T00:00:00Z"},
+        }}
+        quota = USAGE._normalize_opencode_go_quota(payload, 123)
+        self.assertTrue(quota["available"])
+        self.assertEqual(quota["updated"], 123)
+        self.assertEqual([w["id"] for w in quota["windows"]], [
+            "opencode-go-5h", "opencode-go-weekly", "opencode-go-monthly"])
+        self.assertEqual([w["used_pct"] for w in quota["windows"]], [30, 100, 0])
+        self.assertEqual([w["window_minutes"] for w in quota["windows"]], [300, 10080, None])
+        self.assertEqual(quota["windows"][0]["reset"],
+                         int(datetime(2026, 11, 21, 15, tzinfo=timezone.utc).timestamp()))
+        for invalid in [None, False, "30", -1, 101]:
+            payload["usage"]["rolling"]["percent"] = invalid
+            self.assertEqual(len(USAGE._normalize_opencode_go_quota(payload, 123)["windows"]), 2)
+        payload["usage"]["weekly"]["resetsAt"] = "not a timestamp"
+        self.assertEqual(len(USAGE._normalize_opencode_go_quota(payload, 123)["windows"]), 1)
+        self.assertFalse(USAGE._normalize_opencode_go_quota({"usage": []}, 123)["available"])
+
+    def test_opencode_go_unavailable_override_does_not_fall_back(self):
+        name = "TOKEI_OPENCODE_GO_API_KEY"
+        with mock.patch.dict(os.environ, {"TOKEI_OPENCODE_GO_QUOTA": "1",
+                                        "OPENCODE_API_KEY": "different-fixture"}, clear=True), \
+             mock.patch.object(USAGE, "_opencode_go_local_key") as local_key, \
+             mock.patch.object(USAGE, "_opencode_go_usage_request") as request:
+            with mock.patch.object(USAGE, "_PIPED_PROVIDER_KEYS", {name: ""}):
+                self.assertEqual(USAGE.scan_opencode_go_quota()["status"], "unavailable")
+            with mock.patch.object(USAGE, "_PIPED_PROVIDER_KEYS", {}), \
+                 mock.patch.dict(os.environ, {"TOKEI_OPENCODE_GO_REQUIRES_OVERRIDE": "1"}):
+                self.assertEqual(USAGE.scan_opencode_go_quota()["status"], "unavailable")
+            local_key.assert_not_called()
+            request.assert_not_called()
+
+    def test_opencode_go_locked_database_does_not_read_older_credentials(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.dict(os.environ, {"TOKEI_OPENCODE_GO_QUOTA": "1",
+                                        "OPENCODE_API_KEY": "different-fixture"}, clear=True), \
+             mock.patch.object(USAGE, "_PIPED_PROVIDER_KEYS", {}), \
+             mock.patch.object(USAGE, "_opencode_go_usage_request") as request:
+            db = Path(tmp, "go-fixture.db")
+            with closing(sqlite3.connect(db)) as writer, \
+                 mock.patch.object(USAGE, "_opencode_db_paths", return_value=[str(db)]):
+                writer.execute("CREATE TABLE credential (id TEXT, integration_id TEXT, "
+                               "value TEXT, active INTEGER, time_created INTEGER)")
+                writer.execute("INSERT INTO credential VALUES (?, ?, ?, ?, ?)",
+                               ("1", "opencode-go", '{"type":"key","key":"legacy-fixture"}', 1, 1))
+                writer.commit()
+                writer.execute("BEGIN EXCLUSIVE")
+                self.assertEqual(USAGE.scan_opencode_go_quota()["status"], "unavailable")
+            request.assert_not_called()
+
+    def test_opencode_go_dispatcher_requires_a_live_usage_request(self):
+        quota = {"available": True}
+        with mock.patch.object(USAGE, "_provider_quota_enabled", side_effect=lambda name: name == "opencode_go"), \
+             mock.patch.object(USAGE, "scan_opencode_go_quota", return_value=quota) as scan:
+            self.assertEqual(USAGE.scan_provider_quotas()["opencode_go"], {})
+            scan.assert_not_called()
+            self.assertEqual(USAGE.scan_provider_quotas(opencode_go_quota=True)["opencode_go"], quota)
+            scan.assert_called_once()
+
+    def test_opencode_go_caches_by_key_and_handles_rejections_without_leaking_credentials(self):
+        now = datetime(2026, 11, 21, 14, tzinfo=timezone.utc)
+        meters = {"usage": {"rolling": {"percent": 37, "resetsAt": "2026-11-21T14:02:00Z"}}}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {
+                "TOKEI_OPENCODE_GO_QUOTA": "1"}, clear=True), \
+             mock.patch.object(USAGE, "_opencode_go_key", return_value="private-fixture-a") as key, \
+             mock.patch.object(USAGE, "datetime", wraps=datetime) as clock, \
+             mock.patch.object(USAGE, "_opencode_go_usage_request", return_value=(200, meters)) as request:
+            self.isolate_cache(Path(tmp))
+            clock.now.return_value = now
+            legacy_marker = USAGE._provider_credential_marker("opencode_go", key.return_value)
+            USAGE._save_provider_quota_cache(
+                "opencode_go", legacy_marker, {"available": False, "status": "no_subscription"},
+                fetched_at=int(now.timestamp()), cache_unavailable=True)
+            quota = USAGE.scan_opencode_go_quota()
+            self.assertEqual(quota["windows"][0]["used_pct"], 37)
+            request.assert_called_once_with("private-fixture-a")
+            self.assertEqual(USAGE.scan_opencode_go_quota(), quota)
+            self.assertEqual(request.call_count, 1)
+
+            # An elapsed reset triggers a new fetch even inside the normal TTL.
+            clock.now.return_value += timedelta(minutes=2)
+            request.side_effect = TimeoutError("opaque-error-body private-fixture-a")
+            stale = USAGE.scan_opencode_go_quota()
+            self.assertTrue(stale["stale"])
+            self.assertEqual(USAGE.scan_opencode_go_quota(), stale)
+            self.assertEqual(request.call_count, 2)
+
+            key.return_value = "private-fixture-b"
+            self.assertEqual(USAGE.scan_opencode_go_quota()["status"], "unavailable")
+            request.side_effect = None
+            for code, payload, status in [
+                (403, {"cloudflare_error": True, "error_code": 1010}, "unavailable"),
+                (403, {"type": "error", "error": {"type": "ForbiddenError"}}, "unavailable"),
+                (401, {"type": "error", "error": {"type": "AuthError"}}, "invalid_key"),
+                (403, {"type": "error", "error": {
+                    "type": "EntitlementError", "message": "opaque-error-body"}}, "no_subscription"),
+            ]:
+                clock.now.return_value += timedelta(minutes=6)
+                request.return_value = (code, payload)
+                self.assertEqual(USAGE.scan_opencode_go_quota()["status"], status)
+                before = request.call_count
+                self.assertEqual(USAGE.scan_opencode_go_quota()["status"], status)
+                self.assertEqual(request.call_count, before)
+            cache = Path(USAGE.PROVIDER_QUOTA_CACHE).read_text(encoding="utf-8")
+            self.assertNotIn("private-fixture", cache)
+            self.assertNotIn("opaque-error-body", cache)
+
+    def test_opencode_go_curl_keeps_key_off_command_line_and_environment(self):
+        key = "private-fixture"
+        with mock.patch.dict(os.environ, {"OPENCODE_API_KEY": key, "TOKEI_OPENCODE_GO_API_KEY": key,
+                                         "SSLKEYLOGFILE": "keylog.fixture"}, clear=True), \
+             mock.patch.object(USAGE, "_first_existing_file", return_value="/usr/bin/curl"), \
+             mock.patch.object(USAGE.subprocess, "run", return_value=mock.Mock(
+                 returncode=0, stdout=b'{"error_code":1010}\n403')) as run:
+            self.assertEqual(USAGE._opencode_go_usage_request(key), (403, {"error_code": 1010}))
+        argv = run.call_args.args[0]
+        self.assertEqual(argv[:2], ["/usr/bin/curl", "-q"])
+        self.assertEqual(argv[-2:], ["--url", "https://opencode.ai/inference/go/v1/usage"])
+        self.assertNotIn(key, " ".join(argv))
+        self.assertNotIn("--location", argv)
+        self.assertEqual(argv[argv.index("--header") + 1], "@-")
+        self.assertEqual(run.call_args.kwargs["input"], b"Authorization: Bearer private-fixture\n")
+        self.assertNotIn("OPENCODE_API_KEY", run.call_args.kwargs["env"])
+        self.assertNotIn("TOKEI_OPENCODE_GO_API_KEY", run.call_args.kwargs["env"])
+        self.assertNotIn("SSLKEYLOGFILE", run.call_args.kwargs["env"])
 
     def test_provider_http_does_not_follow_redirects_with_credentials(self):
         leaked = []
@@ -74,6 +256,7 @@ class ProviderQuotaTests(unittest.TestCase):
                     self.send_response(302)
                     self.send_header("Location", "/leak")
                     self.end_headers()
+                    self.wfile.write(b"{}")
                     return
                 leaked.append(self.headers.get("Authorization"))
                 self.send_response(200)
@@ -94,6 +277,9 @@ class ProviderQuotaTests(unittest.TestCase):
                 f"http://127.0.0.1:{server.server_port}/start",
                 headers={"Authorization": "Bearer secret"},
             )
+        self.assertEqual(USAGE._provider_json_request(
+            f"http://127.0.0.1:{server.server_port}/start",
+            headers={"Authorization": "Bearer secret"}, include_http_status=True), (302, {}))
         self.assertEqual(leaked, [])
 
     def test_cursor_reads_app_auth_and_maps_usage_summary(self):
@@ -947,7 +1133,9 @@ class ProviderQuotaTests(unittest.TestCase):
             "sub2api": {"available": True},
             "zai": {"available": True},
             "antigravity": {"account": "gemini@example.com"},
-            "_errors": {"antigravity_quota": "local-only diagnostic", "claude": "unreadable log"},
+            "_errors": {"antigravity_quota": "local-only diagnostic", "claude": "unreadable log",
+                        "opencode_go_quota": "local-only diagnostic"},
+            "opencode": {"ranges": {"today": {"out": 10}}, "quota": {"available": True}},
             "grok_bot": {
                 "ranges": {"today": {"sessions": 1}},
                 "quota": {
@@ -962,6 +1150,8 @@ class ProviderQuotaTests(unittest.TestCase):
         for provider in ("cursor", "zed", "sub2api", "zai", "antigravity"):
             self.assertNotIn(provider, snapshot)
         self.assertEqual(snapshot["grok_bot"], payload["grok_bot"])
+        self.assertEqual(snapshot["opencode"], {"ranges": {"today": {"out": 10}}})
+        self.assertIn("quota", payload["opencode"])
         self.assertEqual(snapshot["_errors"], {"claude": "unreadable log"})
         self.assertIn("antigravity_quota", payload["_errors"])
         self.assertIn("cursor", payload)

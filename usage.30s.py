@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# TOKEI_COLLECTOR_REVISION=20
+# TOKEI_COLLECTOR_REVISION=23
 # <bitbar.title>AI Usage Bar</bitbar.title>
 # <bitbar.version>v0.1</bitbar.version>
 # <bitbar.author>local</bitbar.author>
@@ -13,6 +13,7 @@
 # 不读取或解密账号凭据 (config qwenwork_quota_enabled 或 TOKEI_QWENWORK_QUOTA=1)。
 # Cursor / Zed / Sub2API / z.ai 额度默认关闭；开启卡片后才复用本机登录态或 Keychain
 # API Key 查询对应官方/自托管接口。Antigravity 额度只探测已运行的 127.0.0.1 服务。
+# OpenCode Go 额度默认关闭；开启后仅用 Go API Key 查询 OpenCode 官方额度接口。
 # 价格目录与 OpenAI 官方公开价格默认在后台每天核对；不上传本地模型、日志或凭据。
 #   Claude Code: ~/.claude/projects/<proj>/<session>.jsonl  (assistant 行 message.usage,增量)
 #   Codex:       ~/.codex/{sessions,archived_sessions}/**/rollout-*.jsonl[.zst] (token_count 事件,含额度;
@@ -74,12 +75,15 @@ def _linux_xdg_path(env_name, *parts):
 
 
 _PIPED_PROVIDER_KEYS = {}
-_PROVIDER_KEY_NAMES = ("SUB2API_API_KEY", "Z_AI_API_KEY", "TOKEI_MINIMAX_API_KEY")
+_PROVIDER_KEY_NAMES = ("SUB2API_API_KEY", "Z_AI_API_KEY", "TOKEI_MINIMAX_API_KEY",
+                       "TOKEI_OPENCODE_GO_API_KEY")
 
 
 def _read_provider_keys_from_stdin():
-    if not (_IS_LINUX and os.environ.get("TOKEI_HOST") == "tauri"
-            and os.environ.pop("TOKEI_PROVIDER_KEYS_STDIN", None) == "1"):
+    host = os.environ.get("TOKEI_HOST")
+    supported_host = ((_IS_LINUX or _IS_WINDOWS) and host == "tauri") or (
+        sys.platform == "darwin" and host == "macos")
+    if not supported_host or os.environ.pop("TOKEI_PROVIDER_KEYS_STDIN", None) != "1":
         return {}
     try:
         data = sys.stdin.buffer.read(64 * 1024 + 1)
@@ -236,8 +240,11 @@ def _qoder_ide_db_path():
 
 
 HERMES_DB = os.path.join(HOME, ".hermes", "state.db")
+_OPENCODE_XDG_ROOT = os.environ.get("XDG_DATA_HOME", "")
+if not os.path.isabs(_OPENCODE_XDG_ROOT):
+    _OPENCODE_XDG_ROOT = os.path.join(HOME, ".local", "share")
 OPENCODE_DATA_DIR = os.path.expanduser(os.environ.get(
-    "OPENCODE_DATA_DIR", os.path.join(HOME, ".local", "share", "opencode")))
+    "OPENCODE_DATA_DIR", os.path.join(_OPENCODE_XDG_ROOT, "opencode")))
 OPENCODE_DIR = os.path.join(OPENCODE_DATA_DIR, "storage", "message")
 OPENCODE_DB = os.path.join(OPENCODE_DATA_DIR, "opencode.db")
 OPENCODE_DATA_DIRS = _path_candidates(
@@ -7303,6 +7310,7 @@ _PROVIDER_QUOTA_ENV = {
     "antigravity": "TOKEI_ANTIGRAVITY_QUOTA",
     "devin": "TOKEI_DEVIN_QUOTA",
     "minimax": "TOKEI_MINIMAX_QUOTA",
+    "opencode_go": "TOKEI_OPENCODE_GO_QUOTA",
 }
 
 
@@ -7314,8 +7322,8 @@ def _provider_quota_enabled(provider):
     if env == "1":
         return True
     default = provider in ("antigravity", "devin")
-    if provider == "claude_cli":
-        return _tokei_config().get("claude_cli_quota_enabled") is True
+    if provider in ("claude_cli", "opencode_go"):
+        return _tokei_config().get(f"{provider}_quota_enabled") is True
     return bool(_tokei_config().get(f"{provider}_quota_enabled", default))
 
 
@@ -7546,7 +7554,7 @@ def _latest_cached_provider_quota(provider, max_age=None, now_epoch=None, stale=
     return out
 
 
-def _save_provider_quota_cache(provider, marker, quota, fetched_at=None):
+def _save_provider_quota_cache(provider, marker, quota, fetched_at=None, *, cache_unavailable=False):
     usage = quota.get("usage") if isinstance(quota, dict) else None
     usage_ranges = usage.get("ranges") if isinstance(usage, dict) else None
     has_usage = isinstance(usage_ranges, dict) and any(
@@ -7556,7 +7564,7 @@ def _save_provider_quota_cache(provider, marker, quota, fetched_at=None):
         )
         for row in usage_ranges.values()
     )
-    if not isinstance(quota, dict) or (not quota.get("available") and not has_usage):
+    if not isinstance(quota, dict) or not (quota.get("available") or has_usage or cache_unavailable):
         return
     with _PROVIDER_QUOTA_CACHE_LOCK:
         root = _load_json(PROVIDER_QUOTA_CACHE, {})
@@ -7620,7 +7628,7 @@ def _save_provider_quota_attempt(provider, marker, attempted_at=None, result="fa
 
 def _provider_json_request(url, *, headers=None, method="GET", body=None, timeout=5,
                            max_bytes=_PROVIDER_QUOTA_MAX_RESPONSE_BYTES,
-                           allow_insecure_loopback_tls=False):
+                           allow_insecure_loopback_tls=False, include_http_status=False):
     import ipaddress
     import ssl
     import urllib.error
@@ -7657,17 +7665,21 @@ def _provider_json_request(url, *, headers=None, method="GET", body=None, timeou
     opener = urllib.request.build_opener(*handlers)
     try:
         with opener.open(request, timeout=timeout) as response:
+            status = response.status if include_http_status else None
             data = response.read(max_bytes + 1)
     except urllib.error.HTTPError as error:
-        status = error.code
-        error.close()
-        raise RuntimeError(f"HTTP {status}") from error
+        with error:
+            if not include_http_status:
+                raise RuntimeError(f"HTTP {error.code}") from error
+            status = error.code
+            data = error.read(max_bytes + 1)
     if len(data) > max_bytes:
         raise ValueError("provider response too large")
     try:
-        return json.loads(data.decode("utf-8"))
+        payload = json.loads(data.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as error:
         raise ValueError("provider response was not valid JSON") from error
+    return (status, payload) if include_http_status else payload
 
 
 # ----- Cursor -----
@@ -10405,7 +10417,186 @@ def scan_minimax_quota():
     return fetch_minimax_quota() if _provider_quota_enabled("minimax") else {}
 
 
-def scan_provider_quotas(errors=None):
+# ----- OpenCode Go -----
+
+_OPENCODE_GO_USAGE_URL = "https://opencode.ai/inference/go/v1/usage"
+_OPENCODE_GO_MAX_RESPONSE_BYTES = 64 * 1024
+_OPENCODE_GO_METERS = (
+    ("rolling", "opencode-go-5h", "5 小时", 5 * 60),
+    ("weekly", "opencode-go-weekly", "周", 7 * 24 * 60),
+    ("monthly", "opencode-go-monthly", "月", None),
+)
+
+
+def _opencode_go_account_key(value, key_type):
+    if not isinstance(value, dict) or value.get("type") != key_type:
+        return None
+    key = value.get("key")
+    return key.strip() if isinstance(key, str) and key.strip() else None
+
+
+def _opencode_go_local_key():
+    """Return None for a missing Go entry and an empty string for an unreadable one."""
+    data_dirs = _opencode_data_dirs()
+    db_override = os.environ.get("OPENCODE_DB")
+    if db_override == ":memory:":
+        return None
+    if db_override:
+        db_path = _first_existing_file([os.path.join(data_dirs[0], db_override)])
+    else:
+        db_path = next(iter(_opencode_db_paths()), None)
+    if db_path:
+        from contextlib import closing
+
+        try:
+            # A busy credential DB must not be reopened as immutable, which can read an old key.
+            with closing(sqlite3.connect(_sqlite_ro_uri(db_path), uri=True, timeout=0.1)) as connection:
+                credential_table = connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'credential'"
+                ).fetchone()
+                if credential_table:
+                    # V2 owns credential updates. Don't revive a removed key from legacy auth.json.
+                    row = connection.execute(
+                        "SELECT value FROM credential WHERE integration_id = ? "
+                        "ORDER BY active DESC, time_created DESC, id DESC LIMIT 1",
+                        ("opencode-go",),
+                    ).fetchone()
+                    if row is not None:
+                        return _opencode_go_account_key(json.loads(row[0]), "key") or ""
+                    return None
+        except (OSError, sqlite3.Error, TypeError, ValueError):
+            return ""
+
+    auth_path = _first_existing_file(os.path.join(root, "auth.json") for root in data_dirs)
+    if not auth_path:
+        return None
+    auth = _load_json(auth_path, None)
+    if not isinstance(auth, dict):
+        return ""
+    if "opencode-go" in auth:
+        return _opencode_go_account_key(auth["opencode-go"], "api") or ""
+    return None
+
+
+def _opencode_go_key():
+    name = "TOKEI_OPENCODE_GO_API_KEY"
+    if name in _PIPED_PROVIDER_KEYS or os.environ.get("TOKEI_OPENCODE_GO_REQUIRES_OVERRIDE") == "1":
+        # An unreadable override or a failed pipe must not switch the account.
+        return _PIPED_PROVIDER_KEYS.get(name, "").strip()
+    override = os.environ.get(name, "").strip()
+    if override:
+        return override
+    local_key = _opencode_go_local_key()
+    if local_key is not None:
+        return local_key
+    # OpenCode's provider catalog also uses OPENCODE_API_KEY for opencode-go.
+    return (os.environ.get("OPENCODE_GO_API_KEY", "").strip()
+            or os.environ.get("OPENCODE_API_KEY", "").strip() or None)
+
+
+def _opencode_go_usage_request(key):
+    # OpenCode documents curl for this endpoint. Cloudflare can block urllib before auth (#167).
+    paths = ("/usr/bin/curl", "/bin/curl")
+    if _IS_WINDOWS:
+        windows_root = os.environ.get("SystemRoot", "")
+        paths = (os.path.join(windows_root, "System32", "curl.exe"),) \
+            if os.path.isabs(windows_root) else ()
+    curl = _first_existing_file(paths)
+    authorization = f"Bearer {key}"
+    if curl is None:
+        return _provider_json_request(
+            _OPENCODE_GO_USAGE_URL, headers={"Authorization": authorization},
+            max_bytes=_OPENCODE_GO_MAX_RESPONSE_BYTES, include_http_status=True)
+
+    env = os.environ.copy()
+    for name in (*_PROVIDER_KEY_NAMES, "OPENCODE_GO_API_KEY", "OPENCODE_API_KEY", "SSLKEYLOGFILE"):
+        env.pop(name, None)
+    max_bytes = str(_OPENCODE_GO_MAX_RESPONSE_BYTES)
+    # -q skips curlrc. The header goes through stdin and redirects are disabled.
+    # The rate and time limits bound output even with older curl and chunked responses.
+    result = subprocess.run(
+        [curl, "-q", "--silent", "--proto", "=https", "--max-time", "5",
+         "--max-filesize", max_bytes, "--limit-rate", max_bytes, "--header", "@-",
+         "--header", "Accept: application/json", "--write-out", r"\n%{http_code}",
+         "--url", _OPENCODE_GO_USAGE_URL],
+        input=f"Authorization: {authorization}\n".encode("ascii"),
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        timeout=6, env=env, **_NO_WINDOW,
+    )
+    body, _, status = result.stdout.rpartition(b"\n")
+    if result.returncode or not re.fullmatch(rb"[1-5][0-9]{2}", status) \
+            or len(body) > _OPENCODE_GO_MAX_RESPONSE_BYTES:
+        raise ValueError("OpenCode Go request failed")
+    return int(status), json.loads(body.decode("utf-8"))
+
+
+def _normalize_opencode_go_quota(payload, updated):
+    meters = payload.get("usage") if isinstance(payload, dict) else None
+    windows = []
+    if isinstance(meters, dict):
+        for name, window_id, title, window_minutes in _OPENCODE_GO_METERS:
+            meter = meters.get(name)
+            if not isinstance(meter, dict):
+                continue
+            percent = meter.get("percent")
+            reset = parse_ts(meter.get("resetsAt"))
+            if type(percent) is int and 0 <= percent <= 100 and reset and reset.tzinfo:
+                reset_epoch = int(reset.timestamp())
+                if reset_epoch > 0:
+                    windows.append(_provider_window(window_id, title, percent, reset_epoch, window_minutes))
+    return {"available": bool(windows), "windows": windows, "source": "opencode_go", "updated": updated}
+
+
+def scan_opencode_go_quota():
+    provider = "opencode_go"
+    if not _provider_quota_enabled(provider):
+        return {}
+    key = _opencode_go_key()
+    if key is None:
+        return {"available": False, "status": "missing_key"}
+    if key == "":
+        return {"available": False, "status": "unavailable"}
+    if not re.fullmatch(r"[\x21-\x7e]+", key):
+        return {"available": False, "status": "invalid_key"}
+
+    now = int(datetime.now().timestamp())
+    # Refresh cached rejections from collectors that classified every 403 as no_subscription.
+    marker = _provider_credential_marker(provider, key, "usage-v2")
+    cached = _cached_provider_quota(provider, marker, _PROVIDER_QUOTA_TTL, now_epoch=now)
+    if cached and all(window["reset"] > now for window in cached.get("windows", [])):
+        return cached
+
+    if not _provider_quota_recent_attempt_result(provider, marker, _PROVIDER_QUOTA_TTL, now_epoch=now):
+        try:
+            http_status, payload = _opencode_go_usage_request(key)
+        except Exception:
+            pass
+        else:
+            status = None
+            if http_status == 401:
+                status = "invalid_key"
+            elif http_status == 403 and isinstance(payload, dict) and payload.get("type") == "error":
+                error = payload.get("error")
+                if isinstance(error, dict) and error.get("type") == "EntitlementError":
+                    status = "no_subscription"
+            elif http_status == 200:
+                quota = _normalize_opencode_go_quota(payload, now)
+                if quota["available"]:
+                    _save_provider_quota_cache(provider, marker, quota, fetched_at=now)
+                    return quota
+            if status:
+                quota = {"available": False, "status": status}
+                _save_provider_quota_cache(provider, marker, quota, fetched_at=now, cache_unavailable=True)
+                return quota
+        _save_provider_quota_attempt(provider, marker, attempted_at=now)
+
+    fallback = _cached_provider_quota(provider, marker, _PROVIDER_QUOTA_FALLBACK_TTL, now_epoch=now, stale=True)
+    if fallback and fallback.get("available"):
+        return fallback
+    return {"available": False, "status": "unavailable"}
+
+
+def scan_provider_quotas(errors=None, *, opencode_go_quota=False):
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
     all_scans = {
@@ -10415,10 +10606,11 @@ def scan_provider_quotas(errors=None):
         "antigravity": scan_antigravity_quota,
         "devin": scan_devin_quota,
         "minimax": scan_minimax_quota,
+        "opencode_go": scan_opencode_go_quota,
     }
     result = {name: {} for name in (*all_scans, "cursor", "grok_bot")}
     scans = {name: scan for name, scan in all_scans.items()
-             if _provider_quota_enabled(name)}
+             if (name != "opencode_go" or opencode_go_quota) and _provider_quota_enabled(name)}
     cursor_enabled = _provider_quota_enabled("cursor")
     grok_bot_enabled = _provider_quota_enabled("grok_bot")
     if cursor_enabled or grok_bot_enabled:
@@ -14199,9 +14391,12 @@ def scan_deepseek_harness(bounds, cache):
 _OPENCODE_COST_CACHE_VERSION = 6
 
 
+def _opencode_data_dirs():
+    return _path_candidates("TOKEI_OPENCODE_DATA_DIR", OPENCODE_DATA_DIR, *OPENCODE_DATA_DIRS)
+
+
 def _opencode_db_paths():
-    data_dirs = _path_candidates(
-        "TOKEI_OPENCODE_DATA_DIR", OPENCODE_DATA_DIR, *OPENCODE_DATA_DIRS)
+    data_dirs = _opencode_data_dirs()
     direct = [OPENCODE_DB] + [os.path.join(root, "opencode.db") for root in data_dirs]
     database = _first_existing_file(direct)
     if database:
@@ -14219,8 +14414,7 @@ def _opencode_db_paths():
 
 
 def _opencode_json_dirs():
-    data_dirs = _path_candidates(
-        "TOKEI_OPENCODE_DATA_DIR", OPENCODE_DATA_DIR, *OPENCODE_DATA_DIRS)
+    data_dirs = _opencode_data_dirs()
     defaults = [OPENCODE_DIR] + [os.path.join(root, "storage", "message") for root in data_dirs]
     return _existing_dirs(_path_candidates("TOKEI_OPENCODE_DIR", *defaults))
 
@@ -17698,7 +17892,7 @@ def scan_claude_plan():
 
 
 @_with_scan_cache_lock
-def compute(local_only=False):
+def compute(local_only=False, *, opencode_go_quota=False):
     bounds = range_bounds()
     cache = _load_scan_cache()
     errors = {}
@@ -17931,7 +18125,7 @@ def compute(local_only=False):
         kimi_plan = kimi_updated = None
         kimi_quota = _kimi_quota_values(None)
         provider_quotas = {name: {} for name in (
-            "zed", "sub2api", "zai", "antigravity", "devin", "minimax", "cursor", "grok_bot")}
+            "zed", "sub2api", "zai", "antigravity", "devin", "minimax", "cursor", "grok_bot", "opencode_go")}
         codex_reset_cards = {}
     else:
         plan = _safe_scan("claude_plan", scan_claude_plan, lambda: {}, errors) or {}
@@ -17942,7 +18136,7 @@ def compute(local_only=False):
         kimi_limits, kimi_plan, kimi_updated = kimi_live if kimi_live else (None, None, None)
         kimi_quota = _kimi_quota_values(kimi_limits, updated_at=kimi_updated)
         grok_bot_cache_key = _grok_bot_provider_days_cache_key()
-        provider_quotas = scan_provider_quotas(errors)
+        provider_quotas = scan_provider_quotas(errors, opencode_go_quota=opencode_go_quota)
         _cache_dashboard_days(
             cache, _CURSOR_PROVIDER_DAYS_CACHE_KEY,
             ((provider_quotas.get("cursor") or {}).get("usage") or {}).get("days", {}))
@@ -18058,6 +18252,7 @@ def compute(local_only=False):
         },
         "opencode": {
             "ranges": ocranges,
+            "quota": provider_quotas["opencode_go"],
         },
         "qwencode": {
             "ranges": qwcranges,
@@ -18255,12 +18450,12 @@ def _sync_safe_usage_payload(payload):
     for key in ("cursor", "zed", "sub2api", "zai", "antigravity"):
         snapshot.pop(key, None)
     errors = snapshot.get("_errors")
-    if isinstance(errors, dict) and "antigravity_quota" in errors:
+    local_quota_errors = {"antigravity_quota", "opencode_go_quota"}
+    if isinstance(errors, dict) and local_quota_errors.intersection(errors):
         # Readout errors can include local connection or header details.
-        snapshot["_errors"] = {key: value for key, value in errors.items() if key != "antigravity_quota"}
-    # Devin / MiniMax Code 把 token 与账号额度放在同一个键下：token 要同步，
-    # 额度（Devin 的那行带着登录邮箱）同样只留在本机。
-    for key in ("devin", "minimax"):
+        snapshot["_errors"] = {key: value for key, value in errors.items() if key not in local_quota_errors}
+    # These tools synchronize token totals but keep account quotas local.
+    for key in ("devin", "minimax", "opencode"):
         tool = snapshot.get(key)
         if isinstance(tool, dict) and "quota" in tool:
             tool = dict(tool)
@@ -18318,12 +18513,13 @@ def _pricing_metadata():
 
 
 def main_json():
-    d = compute(local_only="--local-only" in sys.argv)
+    local_only = "--local-only" in sys.argv
+    d = compute(local_only=local_only, opencode_go_quota=not local_only)
     d["_pricing"] = _pricing_metadata()
     print(json.dumps(d, ensure_ascii=False))
     if "--no-sync-snapshot" not in sys.argv:
         _write_configured_sync_snapshot(d)
-    if "--local-only" not in sys.argv:
+    if not local_only:
         _schedule_pricing_refresh(d)
 
 
