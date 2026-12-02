@@ -749,3 +749,4 @@
 "远端已包含本机同步提交" = "The remote already has this device’s sync commit";
 "远端持续更新，三次同步重试均失败" = "The remote kept changing; all three sync retries failed";
 "远端没有竞争更新，push 仍失败，请检查认证或分支权限" = "No competing update on the remote, but the push still failed; check authentication or branch permissions";
+"Devin 额度缓存已过期。请打开 Devin 桌面端刷新额度。" = "Devin’s quota cache has expired. Open Devin Desktop to refresh it.";
