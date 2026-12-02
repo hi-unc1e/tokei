@@ -1031,9 +1031,9 @@ struct PanelView: View {
     private func openCodeGoQuotaMessage(_ status: String?) -> String {
         switch status {
         case "missing_key":
-            return L("未找到 OpenCode Go 密钥。请在 OpenCode 中配置，或在「隐私与额度」中填写。")
+            return L("请打开已登录的 OpenCode。")
         case "invalid_key":
-            return L("OpenCode Go 密钥验证失败。请检查或更换密钥。")
+            return L("OpenCode Go 密钥验证失败。请检查 OpenCode 中配置的 Go 密钥。")
         case "no_subscription":
             return L("此密钥无权查询 OpenCode Go 额度。请检查密钥权限和 Go 或 Go Plus 订阅状态。")
         default:
@@ -1044,11 +1044,20 @@ struct PanelView: View {
     /// Devin 的两个来源互不相干，卡片上也分开呈现：上半是 CLI 会话库里的
     /// 本地 token，下半是桌面端启动时写下的套餐额度。任何一半有数据就画那一半。
     func devinBlock(_ r: TokenUsageRange, quota: ProviderQuotaStat) -> some View {
-        tokenAndQuotaBlock(
+        let setupHint = L("请打开一次 Devin 桌面端并登录，它会把套餐额度写入本地；")
+            + L("Token 统计来自 Devin CLI 的会话库。")
+        let quotaHint: String?
+        switch quota.status {
+        case "cache_expired":
+            quotaHint = L("Devin 额度缓存已过期。请打开 Devin 桌面端刷新额度。")
+        case "desktop_cache_missing":
+            quotaHint = setupHint
+        default:
+            quotaHint = nil
+        }
+        return tokenAndQuotaBlock(
             title: "Devin", toolID: "devin", tint: Theme.devin, r, quota: quota,
-            modelsOpen: $devinModelsOpen,
-            emptyHint: L("请打开一次 Devin 桌面端并登录，它会把套餐额度写入本地；")
-                + L("Token 统计来自 Devin CLI 的会话库。"))
+            modelsOpen: $devinModelsOpen, emptyHint: setupHint, quotaHint: quotaHint)
     }
 
     /// MiniMax Code：token 来自桌面端的本地库，额度要用户在设置里填 Token Plan Key
@@ -1063,7 +1072,7 @@ struct PanelView: View {
 
     private func tokenAndQuotaBlock(
         title: String, toolID: String, tint: Color, _ r: TokenUsageRange,
-        quota: ProviderQuotaStat, modelsOpen: Binding<Bool>, emptyHint: String
+        quota: ProviderQuotaStat, modelsOpen: Binding<Bool>, emptyHint: String, quotaHint: String? = nil
     ) -> some View {
         let hasUsage = r.sessions > 0
         return VStack(alignment: .leading, spacing: 11) {
@@ -1081,8 +1090,9 @@ struct PanelView: View {
             if quota.available {
                 if hasUsage { thinDivider }
                 providerQuotaContent(quota, tint: tint)
-            } else if !hasUsage {
-                Text(emptyHint)
+            } else if let hint = quotaHint ?? (hasUsage ? nil : emptyHint) {
+                if hasUsage { thinDivider }
+                Text(hint)
                     .font(.system(size: Theme.fontSize(10)))
                     .foregroundStyle(Theme.tTertiary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -3067,9 +3077,7 @@ struct PanelView: View {
     @State private var miniMaxKey = ""
     @State private var miniMaxKeyStored = false
     @State private var providerSettingsResult = ""
-    @State private var openCodeGoKey = ""
-    @State private var openCodeGoKeyStored = false
-    @State private var openCodeGoSettingsResult = ""
+    @State private var openCodeGoSettingsError = ""
     @State private var grokBotAuthorizing = false
     @State private var grokBotAuthorizationResult = ""
     @State private var zedAuthorizing = false
@@ -3778,39 +3786,12 @@ struct PanelView: View {
         settingsToggleRow(L("OpenCode Go / Go Plus 额度查询"), isOn: Binding(
             get: { openCodeGoQuotaEnabled }, set: setOpenCodeGoQuotaEnabled
         ))
-        Text(L("默认关闭。开启即授权 Tokei 自动读取 OpenCode 已配置的 Go 密钥，仅请求 OpenCode 官方额度接口。手动填写的密钥优先使用，保存在 macOS 钥匙串。清除后恢复自动读取。"))
+        Text(L("开启后自动使用 OpenCode 的登录态或已配置的 Go 密钥查询额度。"))
             .font(.system(size: Theme.fontSize(8.5)))
             .foregroundStyle(Theme.tTertiary)
             .fixedSize(horizontal: false, vertical: true)
-        if openCodeGoQuotaEnabled {
-            VStack(alignment: .leading, spacing: 6) {
-                providerSettingsField(
-                    label: "API Key",
-                    placeholder: openCodeGoKeyStored ? L("已保存，留空不修改") : L("手动填写（可选）"),
-                    text: $openCodeGoKey,
-                    secure: true
-                )
-                HStack(spacing: 8) {
-                    settingsActionButton(icon: "checkmark.circle", title: L("保存密钥")) {
-                        saveOpenCodeGoKey(openCodeGoKey)
-                    }
-                    .disabled(openCodeGoKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    if openCodeGoKeyStored {
-                        settingsActionButton(icon: "trash", title: L("清除密钥")) {
-                            saveOpenCodeGoKey("")
-                        }
-                    }
-                    Spacer(minLength: 0)
-                }
-            }
-            .onAppear {
-                guard !Shot.isOffline else { return }
-                openCodeGoKeyStored = ProviderCredentialStore.token(for: .openCodeGo) != nil
-            }
-            .onDisappear { openCodeGoKey = "" }
-        }
-        if !openCodeGoSettingsResult.isEmpty {
-            Text(openCodeGoSettingsResult)
+        if !openCodeGoSettingsError.isEmpty {
+            Text(openCodeGoSettingsError)
                 .font(.system(size: Theme.fontSize(8.5)))
                 .foregroundStyle(Theme.tSecondary)
         }
@@ -3818,28 +3799,11 @@ struct PanelView: View {
 
     private func setOpenCodeGoQuotaEnabled(_ enabled: Bool) {
         guard SyncManager.setProviderQuotaEnabled("opencode_go", enabled: enabled) else {
-            openCodeGoSettingsResult = L("保存失败")
+            openCodeGoSettingsError = L("保存失败")
             return
         }
         openCodeGoQuotaEnabled = enabled
-        openCodeGoSettingsResult = ""
-        store.refresh()
-    }
-
-    private func saveOpenCodeGoKey(_ input: String) {
-        let token = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        let clearing = token.isEmpty
-        if !clearing, ProviderCredentialStore.openCodeGoCredentialPayload(token) == nil {
-            openCodeGoSettingsResult = L("OpenCode Go 密钥过长。")
-            return
-        }
-        guard ProviderCredentialStore.setToken(token, for: .openCodeGo) else {
-            openCodeGoSettingsResult = clearing ? L("清除失败") : L("保存失败")
-            return
-        }
-        openCodeGoKey = ""
-        openCodeGoKeyStored = !clearing
-        openCodeGoSettingsResult = clearing ? L("已清除") : L("已保存")
+        openCodeGoSettingsError = ""
         store.refresh()
     }
 
