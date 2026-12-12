@@ -689,7 +689,7 @@
 "双用量按顺序显示前两项，单用量显示用量最大的工具。鼠标悬停可看工具、范围和精确 Token 数；全部关闭时只留图标。" = "Dual usage shows the first two items in order; single usage shows the tool with the most usage. Hover to see tool, range and exact token counts; with all disabled only the icon remains.";
 "托盘显示" = "Tray display";
 "显示内容" = "Display content";
-"本周期" = "This period";
+"本周期" = "Current cycle";
 "用量来源" = "Usage source";
 "用量范围" = "Usage range";
 "额度百分比" = "Quota percentage";

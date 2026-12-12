@@ -4,7 +4,7 @@
 import { CARDS } from "../../cards/registry";
 import { hasSecret, updateTokeiConfig } from "../../lib/native";
 import { getPref, setPref } from "../../lib/prefs";
-import { call, inTauri } from "../../lib/collector";
+import { call, isTauri } from "../../lib/collector";
 
 const OPENCODE_GO_PREF = "openCodeGoQuotaEnabled";
 
@@ -58,7 +58,7 @@ function cardShown(visibleKey: string): boolean {
  */
 export async function syncCollectorConfigOnLaunch(): Promise<void> {
   let saved: Record<string, unknown> | undefined;
-  if (inTauri) {
+  if (isTauri()) {
     try {
       saved = await call<Record<string, unknown>>("read_tokei_config");
     } finally {
@@ -71,9 +71,10 @@ export async function syncCollectorConfigOnLaunch(): Promise<void> {
     patch[configKey] = cardShown(visibleKey);
   }
   for (const [prefKey, configKey] of Object.entries(PRIVACY_CONFIG_KEYS)) {
+    if (prefKey === OPENCODE_GO_PREF) continue;
     patch[configKey] = getPref(prefKey, false);
   }
   patch.minimax_quota_enabled = cardShown("showMiniMax") && (await minimaxKeyStored());
   await updateTokeiConfig(patch);
-  if (inTauri) await call("set_doubaowork_quota_enabled", { enabled: patch.doubaowork_quota_enabled }).catch(console.error);
+  if (isTauri()) await call("set_doubaowork_quota_enabled", { enabled: patch.doubaowork_quota_enabled }).catch(console.error);
 }

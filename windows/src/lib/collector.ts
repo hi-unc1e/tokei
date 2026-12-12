@@ -2,7 +2,14 @@
 // 走 vite.config.ts 里的开发中间件（同样是跑一遍 usage.30s.py）。
 import { invoke } from "@tauri-apps/api/core";
 
-export const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+export function isTauri(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+// Keep the snapshot for UI code that reads this flag during module setup. Native
+// bridge calls must use isTauri() because tests and embedded surfaces can attach
+// the bridge after this module has loaded.
+export const inTauri = isTauri();
 
 export async function runCollector(args: string[]): Promise<string> {
   if (inTauri) return invoke<string>("run_collector", { args });
@@ -17,6 +24,6 @@ export async function collectJSON<T>(args: string[]): Promise<T> {
 
 /** Rust 侧的其他命令；浏览器调试时没有，就什么都不做。 */
 export async function call<T>(command: string, args?: Record<string, unknown>): Promise<T | undefined> {
-  if (!inTauri) return undefined;
+  if (!isTauri()) return undefined;
   return invoke<T>(command, args);
 }
