@@ -32,14 +32,23 @@ export interface PerfStat extends PerfModelStat {
   models?: Record<string, PerfModelStat> | null;
 }
 
+const perfModelsByKey = new WeakMap<Record<string, PerfModelStat>, Map<string, PerfModelStat>>();
+
 /** 按模型行的显示名找这一行的速度；对不上时只比字母和数字（GLM-5.3 / glm 5.3）。 */
 export function modelPerf(perf: PerfStat | null | undefined, name: string): PerfModelStat | undefined {
   const models = perf?.models;
   if (!models) return undefined;
   if (models[name]) return models[name];
-  const key = matchKey(name);
-  const hit = Object.entries(models).find(([k]) => matchKey(k) === key);
-  return hit?.[1];
+  let index = perfModelsByKey.get(models);
+  if (!index) {
+    index = new Map();
+    for (const [label, value] of Object.entries(models)) {
+      const key = matchKey(label);
+      if (!index.has(key)) index.set(key, value);
+    }
+    perfModelsByKey.set(models, index);
+  }
+  return index.get(matchKey(name));
 }
 
 export function matchKey(name: string): string {
@@ -88,6 +97,18 @@ export interface ClaudeStat {
   qf_stale?: boolean | null;
 }
 
+export interface CodexServiceTier {
+  tier: string;
+  threshold?: number;
+  long_context: boolean;
+  fallback: boolean;
+  requests: number;
+  cost: number;
+  pin: number;
+  pout: number;
+  pcr: number;
+}
+
 export interface TokenModelStat {
   model_id?: string | null;
   name: string;
@@ -105,6 +126,7 @@ export interface TokenModelStat {
   pcr?: number;
   /** 没有公开价、按别的模型估算时参照的模型名。 */
   pref?: string | null;
+  service_tiers?: CodexServiceTier[];
 }
 
 export interface CodexRange {
@@ -233,7 +255,7 @@ export interface Usage {
   codex: CodexStat;
   doubaowork?: DoubaoWorkStat | null;
   // 其余各家：gemini、grok、grok_bot、qoder、qoderwork、qodercli、qodercli_cn、hermes、
-  // zcode、mimocode、openclaw、pi、prime_agent、workbuddy、workbuddy_ai、codebuddy、
+  // zcode、mimocode、deveco、openclaw、pi、prime_agent、workbuddy、workbuddy_ai、codebuddy、
   // deepseek_harness、opencode、qwencode、qwenwork、kimicode、musecode、cmdcode、devin、
   // minimax、antigravity、cursor、zed、sub2api、zai
   // eslint-disable-next-line @typescript-eslint/no-explicit-any

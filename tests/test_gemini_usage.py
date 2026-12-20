@@ -47,6 +47,78 @@ class GeminiUsageTests(unittest.TestCase):
         USAGE.GEMINI_DIR = self.old_dir
         USAGE.GEMINI_DIRS = self.old_dirs
 
+    def test_warm_session_summary_survives_json_cache_roundtrip_and_rebuilds_only_changed_file(self):
+        with tempfile.TemporaryDirectory() as root:
+            USAGE.GEMINI_DIR, USAGE.GEMINI_DIRS = root, [root]
+            now = datetime.now().astimezone().isoformat()
+            paths = [Path(root) / f"session-{i}.json" for i in (1, 2)]
+
+            def write(path, amount):
+                path.write_text(json.dumps({"sessionId": path.stem, "messages": [
+                    gemini_message(path.stem, amount, now)]}))
+
+            for path in paths:
+                write(path, 100)
+            cache = {}
+            bounds = USAGE.range_bounds()
+            first = USAGE.scan_gemini(bounds, cache)
+            cache = json.loads(json.dumps(cache))
+            with mock.patch.object(USAGE, "_gemini_session_days", wraps=USAGE._gemini_session_days) as rebuild:
+                self.assertEqual(USAGE.scan_gemini(bounds, cache), first)
+                rebuild.assert_not_called()
+                write(paths[1], 2000)
+                updated = USAGE.scan_gemini(bounds, cache)
+                self.assertEqual(updated["ranges"]["all"]["in"], 2100)
+                self.assertEqual(rebuild.call_count, 1)
+                with mock.patch.object(USAGE, "_local_timezone_name", return_value="changed"):
+                    USAGE.scan_gemini(bounds, cache)
+                self.assertEqual(rebuild.call_count, 3)
+
+    def test_packed_cli_events_survive_repricing_and_recover_from_damage(self):
+        with tempfile.TemporaryDirectory() as root:
+            USAGE.GEMINI_DIR, USAGE.GEMINI_DIRS = root, [root]
+            path = Path(root) / "session-large.json"
+            now = datetime.now().astimezone().isoformat()
+            path.write_text(json.dumps({"sessionId": "large", "messages": [
+                gemini_message(str(i), 100 + i, now) for i in range(80)]}))
+            cache = {}
+            bounds = USAGE.range_bounds()
+            first = USAGE.scan_gemini(bounds, cache)
+            cache = json.loads(json.dumps(cache))
+            entry = cache["gemini"][str(path.resolve())]
+            self.assertNotIn("events", entry)
+            price = {"in": 100, "out": 50, "cache_read": 0}
+            with mock.patch.object(USAGE, "gemini_price", return_value=price), \
+                 mock.patch.object(USAGE, "_load_gemini_usage_file", side_effect=AssertionError("reopened log")):
+                repriced = USAGE.scan_gemini(bounds, cache)
+            self.assertEqual(first["ranges"]["all"]["in"], repriced["ranges"]["all"]["in"])
+            self.assertNotEqual(first["ranges"]["all"]["cost"], repriced["ranges"]["all"]["cost"])
+            entry["packed_events"] = "damaged"
+            with mock.patch.object(USAGE, "_load_gemini_usage_file", wraps=USAGE._load_gemini_usage_file) as read:
+                recovered = USAGE.scan_gemini(bounds, cache)
+                read.assert_called_once_with(str(path.resolve()))
+            self.assertEqual(first, recovered)
+
+    def test_named_profile_totals_exclude_ambiguous_session_and_sync_labels(self):
+        with tempfile.TemporaryDirectory() as root:
+            paths = {name: Path(root, name) for name in ("personal", "work")}
+            for path in paths.values():
+                path.mkdir()
+            now = datetime.now().astimezone().isoformat()
+            for folder, sid, amount in [("personal", "a", 100), ("work", "b", 200),
+                                        ("personal", "shared", 50), ("work", "shared", 50)]:
+                (paths[folder] / f"session-{sid}.json").write_text(json.dumps({
+                    "sessionId": sid, "messages": [gemini_message(sid, amount, now)]}))
+            config = {"gemini_usage_profiles": {name: str(path) for name, path in paths.items()}}
+            with mock.patch.object(USAGE, "_tokei_config", return_value=config):
+                result = USAGE.scan_gemini(USAGE.range_bounds(), {})
+            amounts = {row["label"]: row["tokens"]["today"] for row in result["profiles"]}
+            self.assertEqual(amounts, {"personal": 112, "work": 212, None: 62})
+            self.assertEqual(sum(amounts.values()), USAGE._gemini_token_total(result["ranges"]["today"]))
+            synced = USAGE._sync_safe_usage_payload({"gemini": result})
+            self.assertNotIn("profiles", synced["gemini"])
+            self.assertIn("profiles", result)
+
     def test_orchestrator_roles_use_official_gemini_4_prices_offline(self):
         aliases = {
             "gemini-pro-orchestrator-g1-pro": ("google/gemini-4-argon", (4, 20, 0.2)),
@@ -294,6 +366,24 @@ class GeminiUsageTests(unittest.TestCase):
         self.assertEqual(parsed["events"][0]["tokens"]["input"], 40)
         self.assertNotIn("timing", parsed["events"][0])
 
+    def test_rewind_uses_non_usage_ids_and_preserves_overwrite_order(self):
+        stamp = "2026-10-25T01:00:00Z"
+        rows = [
+            {"sessionId": "before", "lastUpdated": stamp},
+            gemini_message("keep", 10, stamp), {"id": "user", "type": "user"},
+            gemini_message("drop", 30, stamp), gemini_message("keep", 20, stamp),
+            {"$rewindTo": "user"}, {"$set": {"sessionId": "after"}},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "log.jsonl")
+            path.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+            result = USAGE._load_gemini_usage_file(str(path))
+            self.assertEqual((result["sid"], result["updated"]), ("after", stamp))
+            self.assertEqual([(e["id"], e["tokens"]["input"]) for e in result["events"]], [("keep", 20)])
+            with path.open("a", encoding="utf-8") as file:
+                file.write('\n{"$rewindTo":"absent"}')
+            self.assertEqual(USAGE._load_gemini_usage_file(str(path))["events"], [])
+
     def test_antigravity_sqlite_protobuf_parsing_and_scan(self):
         def encode_varint(val):
             res = bytearray()
@@ -385,7 +475,7 @@ class GeminiUsageTests(unittest.TestCase):
             self.assertEqual(usage["out"], 150)  # 50 + 100
             self.assertEqual(usage["thoughts"], 60)  # 20 + 40
             perf = USAGE._perf_summary(usage.get("perf"))
-            self.assertEqual(perf["tps"], 150.0, "回复 token / 流式时长：150 / 1 秒")
+            self.assertEqual(perf["tps"], 210.0, "回复 + 思考 token / 流式时长：210 / 1 秒")
             self.assertEqual(usage["sessions"], {"session-12345"})
             self.assertEqual(cached_res["ranges"]["all"]["in"], 2700)
             self.assertTrue(cache["_dirty"])
@@ -480,8 +570,8 @@ class AntigravityRobustnessTests(unittest.TestCase):
             usage = USAGE.scan_gemini(USAGE.range_bounds(), cache)["ranges"]["all"]
             perf = USAGE._perf_summary(usage["perf"], name=USAGE.nice_model)
             self.assertEqual((usage["out"], usage["thoughts"]), (3166, 550))
-            self.assertEqual((perf["n"], perf["o"], perf["g"], perf["tps"]), (2, 3166, 57.983, 54.6))
-            self.assertEqual(perf["models"][USAGE.nice_model("gemini-4-neon")]["tps"], 53.8)
+            self.assertEqual((perf["n"], perf["o"], perf["g"], perf["tps"]), (2, 3716, 57.983, 64.1))
+            self.assertEqual(perf["models"][USAGE.nice_model("gemini-4-neon")]["tps"], 62.6)
             self.assertEqual(perf["tn"], 2)
             self.assertEqual(cache["gemini"][path]["events"][0]["timing"], [5.9404, 56.9831])
 
@@ -498,6 +588,82 @@ class AntigravityRobustnessTests(unittest.TestCase):
             kept = USAGE.scan_gemini(USAGE.range_bounds(), cache)["ranges"]["all"]
         self.assertEqual(kept["perf"], usage["perf"])
         self.assertEqual(kept["out"], 3166)
+
+    def test_thinking_only_step_counts_toward_stream_rate_without_changing_tokens(self):
+        isolate_ledger(self)
+        f = self._field
+        stamp = int(datetime.now().astimezone().timestamp())
+
+        def duration(nanoseconds):
+            seconds, nanos = divmod(nanoseconds, 1_000_000_000)
+            return f(1, 0, seconds) + f(2, 0, nanos)
+
+        def step(model, reply, thoughts, stream):
+            tokens = f(3, 0, reply + thoughts) + f(9, 0, thoughts) + f(10, 0, reply)
+            record = (f(19, 2, model) + f(4, 2, tokens)
+                      + f(9, 2, f(4, 2, f(1, 0, stamp)))
+                      + f(11, 2, duration(1_000_000_000)) + f(12, 2, duration(stream)))
+            return f(1, 2, record)
+
+        # 回复不足 _PERF_MIN_OUTPUT 的纯思考步骤：按回复计会被整条丢掉，按回复 + 思考计才进样本。
+        # A thinking-only step is below _PERF_MIN_OUTPUT on replies alone and must still count.
+        path = self._write_db([
+            step("gemini-4-neon", 0, 1500, 10_000_000_000),
+            step("gemini-4-hydrogen", 100, 0, 2_000_000_000),
+        ])
+
+        with mock.patch.object(USAGE, "_gemini_session_files", return_value=[path]):
+            usage = USAGE.scan_gemini(USAGE.range_bounds(), {})["ranges"]["all"]
+        perf = USAGE._perf_summary(usage["perf"], name=USAGE.nice_model)
+
+        self.assertEqual((usage["out"], usage["thoughts"]), (100, 1500))
+        self.assertEqual((perf["n"], perf["o"], perf["g"], perf["tps"]), (2, 1600, 12.0, 133.3))
+        self.assertEqual(perf["models"][USAGE.nice_model("gemini-4-neon")]["tps"], 150.0)
+
+    def test_profile_discovery_rejects_broad_roots_and_external_links(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            logs = home / "logs"
+            logs.mkdir()
+            outside = home / "private"
+            outside.mkdir()
+            (outside / "session-1.json").touch()
+            if os.name != "nt":
+                (logs / "link").symlink_to(outside, target_is_directory=True)
+                (logs / "external.db").symlink_to(outside / "session-1.json")
+            config = {"gemini_usage_profiles": {"root": home.anchor, "home": str(home),
+                       "unc": "//external/share", "relative": "..", "work": str(logs)}}
+            with mock.patch.object(USAGE, "HOME", str(home)), \
+                 mock.patch.object(USAGE, "_tokei_config", return_value=config), \
+                 mock.patch.object(USAGE, "_gemini_app_databases", return_value=[]), \
+                 mock.patch.object(USAGE, "_path_candidates", return_value=[str(logs)]):
+                self.assertEqual(USAGE._gemini_profile_roots(), {"work": os.path.normcase(str(logs))})
+                self.assertEqual(USAGE._gemini_session_files(), [])
+
+    def test_gemini_tree_matches_chats_context_hidden_files_overlapping_roots_and_links(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp, "sessions[1]")
+            wanted = ["top.db", "a/nested/session-log.jsonl", "a/chats/sub/child.jsonl", "b/session-你好.json"]
+            ignored = [".hidden/session-x.json", "a/.hidden.db", "a/nested/child.jsonl", "session-x.txt",
+                       "a/nested/chats/unrelated.jsonl", "a/chats/sub/conversation_summaries.db"]
+            for name in wanted + ignored:
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+            shared = Path(tmp, "shared")
+            shared.mkdir()
+            anon = shared / "anon.jsonl"
+            anon.touch()
+            try:
+                (root / "b/chats").symlink_to(shared, target_is_directory=True)
+                (shared / "cycle").symlink_to(shared, target_is_directory=True)
+            except OSError as error:
+                self.skipTest(f"Symbolic links unavailable: {error}")
+            with mock.patch.object(USAGE, "GEMINI_DIR", str(root)), mock.patch.object(USAGE, "GEMINI_DIRS", []), \
+                 mock.patch.dict(os.environ, {"TOKEI_GEMINI_DIR": ""}), \
+                 mock.patch.object(USAGE, "_gemini_app_databases", return_value=[]):
+                paths = USAGE._gemini_session_files([str(root / "a/chats"), str(shared)])
+            self.assertEqual(paths, sorted([str((root / name).resolve()) for name in wanted] + [str(anon.resolve())]))
 
     def test_t3_profiles_merge_with_native_sessions_and_keep_archived_usage(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -542,6 +708,63 @@ class AntigravityRobustnessTests(unittest.TestCase):
                 usage = USAGE.scan_gemini(bounds, {})["ranges"]["all"]
                 self.assertEqual(usage["in"], 3160)
                 self.assertEqual(usage["sessions"], {"app-next"})
+
+    def test_legacy_orca_profiles_and_malformed_step_indices(self):
+        stamp = int(datetime.now().astimezone().timestamp())
+        with tempfile.TemporaryDirectory() as tmp:
+            sessions = Path(tmp) / "orca" / "agy-sessions"
+            ids = set()
+            for profile in ("personal", "work"):
+                path = self._write_db([self._step(stamp)], path=sessions / profile / "conversations" / "same.db")
+                db = sqlite3.connect(path)
+                try:
+                    db.execute("CREATE TABLE steps (idx, metadata)")
+                    db.execute("INSERT INTO steps VALUES (?, ?)", ("oops", self._field(1, 2, self._field(1, 0, stamp))))
+                    db.execute("INSERT INTO gen_metadata VALUES (2, 'invalid')")
+                    db.execute("INSERT INTO gen_metadata VALUES (3, zeroblob(4194305))")
+                    db.commit()
+                finally:
+                    db.close()
+                parsed = USAGE._load_antigravity_db(path)
+                self.assertEqual(len(parsed["events"]), 1)
+                self.assertNotIn(profile, parsed["sid"])
+                ids.add(parsed["sid"])
+            self.assertEqual(len(ids), 2)
+
+    def test_orca_sessions_reach_today_once_alongside_native_copies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            native = home / ".gemini" / "antigravity-cli" / "conversations"
+            native.mkdir(parents=True)
+            roaming = home / "AppData" / "Roaming"
+            config = home / ".config"
+            app_data = home / "Library" / "Application Support"
+            if os.name == "nt":
+                app_data = roaming
+            elif sys.platform.startswith("linux"):
+                app_data = config
+            orca = app_data / "orca" / "agy-sessions"
+            with mock.patch.object(USAGE, "HOME", str(home)), \
+                    mock.patch.object(USAGE, "APPDATA", str(roaming)), \
+                    mock.patch.object(USAGE, "GEMINI_DIR", str(native)), \
+                    mock.patch.object(USAGE, "GEMINI_DIRS", []), \
+                    mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config), "TOKEI_GEMINI_DIR": ""}), \
+                    mock.patch.object(USAGE, "_LEDGER_FILE", str(home / "ledger.json")), \
+                    mock.patch.object(USAGE, "_ANTIGRAVITY_QUOTA_USAGE_FILE", str(home / "cycles.json")):
+                cache = {}
+                bounds = USAGE.range_bounds()
+                stamp = int(bounds["today"].timestamp())
+                self.assertEqual(USAGE.scan_gemini(bounds, cache)["ranges"]["today"]["in"], 0)
+                first = orca / "first" / "conversations" / "session.db"
+                self._write_db([self._step(stamp, inp=140, cached=0)], path=first, cascade_id="first")
+                shutil.copy2(first, native / "renamed.db")
+                second = orca / "second" / "conversations" / "session.db"
+                self._write_db([self._step(stamp, inp=230, cached=0)], path=second, cascade_id="second")
+                self._write_db([self._step(stamp)], path=orca / "second" / "unrelated.db")
+                for _ in range(2):
+                    today = USAGE.scan_gemini(bounds, cache)["ranges"]["today"]
+                    self.assertEqual(today["in"], 370)
+                    self.assertEqual(today["sessions"], {"first", "second"})
 
     def test_t3_home_override_is_discovered_on_the_next_scan(self):
         with tempfile.TemporaryDirectory() as tmp:

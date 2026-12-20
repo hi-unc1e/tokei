@@ -30,6 +30,7 @@ Tokei 是一款 **macOS 菜单栏应用**，实时追踪 20+ 款 AI 编程工具
 |------|----------|
 | **Claude Code** | Token（输入/输出/缓存）、成本、配额、模型 |
 | **Codex CLI** | Token、成本、配额、会话 |
+| **Skydive**（macOS） | 本机会话时长、任务数、Codex 共享周额度和按时长估算的消耗 |
 | **Gemini / Antigravity CLI** | Token、思考量、成本、模型 |
 | **Cursor** | 账号 Token、请求、API 价成本、按模型统计、套餐额度 |
 | **Zed** | Edit Predictions、订阅周期、账号与套餐 |
@@ -45,6 +46,7 @@ Tokei 是一款 **macOS 菜单栏应用**，实时追踪 20+ 款 AI 编程工具
 | **Hermes** | Token、成本、缓存命中率、模型 |
 | **ZCode** | Token（输入/输出/缓存/推理）、成本、模型 |
 | **MiMoCode** | Token（输入/输出/缓存/推理）、成本、模型 |
+| **DevEco Code** | Token（输入/输出/缓存/推理）、模型、会话、项目；内置华为通道免费，只展示消息里记录的成本 |
 | **OpenClaw** | Token、成本、任务、模型 |
 | **Pi Coding Agent CLI** | Token、成本、缓存命中率、模型、项目 |
 | **Prime Agent** | Token、成本、缓存命中率、模型、项目（含 RLM 子代理） |
@@ -58,6 +60,7 @@ Tokei 是一款 **macOS 菜单栏应用**，实时追踪 20+ 款 AI 编程工具
 | **Qoder** | Token、调用次数、配额 |
 | **QoderWork** | Token、调用次数、配额 |
 | **Kimi Code** | Token（输入/输出/缓存）、会话、模型、项目、配额（5h / 订阅周期） |
+| **Muse 桌面版**（macOS，默认关闭） | 主聊天的输入、输出、平均输出速度、首字延迟和本机历史统计 |
 | **Muse Code** | Token（输入/输出/缓存/推理）、成本、模型、项目 |
 | **Command Code** | Token（输入/输出/缓存）、成本、模型、项目 |
 | **GitHub Copilot** | 已核实输出（含推理，Output only）、Premium Requests、会话、模型、项目（本地日志） |
@@ -88,6 +91,7 @@ Tokei 是一款 **macOS 菜单栏应用**，实时追踪 20+ 款 AI 编程工具
 
 ### 时间维度
 - 今天 / 昨天 / 本周 / 上周 / 本月 / 今年
+- macOS：点时间选项旁的日历，自选起止日期（含首尾两天），查看本机账本中的工具用量、成本、每日趋势和模型排行。
 - 随时切换，对比不同时段用量趋势
 
 ### 项目追踪
@@ -224,7 +228,8 @@ chmod +x ~/.tokei/tokei-sync.sh
 |------|----------|
 | Claude Code | `~/.claude/projects/<proj>/<session>.jsonl` |
 | Codex CLI | `~/.codex/sessions/YYYY/MM/DD/*.jsonl` |
-| Gemini / Antigravity CLI | `~/.gemini/antigravity-cli/conversations/*.db`、`~/.gemini/gemini-cli/conversations/*.json`、`${T3CODE_HOME:-~/.t3}/userdata/providers/antigravity/*/antigravity-acp/conversations/*.db` |
+| Skydive | `~/Library/Application Support/com.openai.sky.dive/Tasks/*/primary.sqlite3`。按会话时间戳合并重叠时段，历史统计保存在 `~/.tokei/skydive_history.json`，不参与设备同步。独立消耗为估算值。 |
+| Gemini / Antigravity CLI | `~/.gemini/antigravity-cli/conversations/*.db`、`~/.gemini/gemini-cli/conversations/*.json`、`${T3CODE_HOME:-~/.t3}/userdata/providers/antigravity/*/antigravity-acp/conversations/*.db`、Orca 应用数据目录下的 `agy-sessions/*/conversations/*.db` |
 | Cursor | `~/Library/Application Support/Cursor/User/globalStorage/state.vscdb` 登录态 + Cursor usage summary / usage-events API（卡片默认关闭） |
 | Zed | `~/.config/zed/settings.json` + Zed Keychain 登录态 + Cloud API（卡片默认关闭） |
 | Sub2API | macOS Keychain API Key + 自定义 Base URL 的 `/v1/usage`（卡片默认关闭） |
@@ -246,6 +251,7 @@ chmod +x ~/.tokei/tokei-sync.sh
 | Qoder | `~/.qodo-ai/sessions/*.jsonl` |
 | QoderWork | `~/Library/Application Support/Qoder/SharedClientCache/cache/db/local.db` |
 | Kimi Code | `${KIMI_CODE_HOME:-~/.kimi-code}/sessions/*/*/agents/*/wire.jsonl`；兼容旧版 `${KIMI_SHARE_DIR:-~/.kimi}/sessions/*/*/wire.jsonl`；额度用本机登录态查 `api.kimi.com/coding/v1/usages` |
+| Muse 桌面版 | 在「设置 → 显示卡片」打开 Muse。首次使用在 Muse 主聊天发送一次 `/usage on`，已开启可跳过。Tokei 从本机缓存自动统计 Token 和速度，历史保存在 `~/.tokei/muse_history.sqlite3`。无需辅助功能权限，关闭卡片即停止采集。 |
 | Muse Code | `${TOKEI_MUSE_DIR:-~/.local/share/muse}/sessions/*/*/*/session.jsonl` |
 | Command Code | `${TOKEI_CMDCODE_DIR:-~/.commandcode}/projects/*/*.jsonl` |
 | Qoder Desktop | `~/Library/Application Support/Qoder/SharedClientCache/cache/db/local.db` |
@@ -254,8 +260,27 @@ chmod +x ~/.tokei/tokei-sync.sh
 | Qoder CN | `~/.qoder-cn/projects/**/*.jsonl`（可用 `TOKEI_QODERCLI_CN_DIR` 覆盖） |
 | ZCode | `~/.zcode/cli/db/db.sqlite` |
 | MiMoCode | `~/Library/Application Support/mimocode/mimocode*.db` 或 `~/.local/share/mimocode/mimocode*.db` |
+| DevEco Code | `~/.local/share/deveco/deveco*.db`（Windows：`%LOCALAPPDATA%\deveco`；可用 `TOKEI_DEVECO_DATA_DIR` 或 `DEVECO_STORAGE_ROOT` 覆盖） |
 | Devin | Token：`~/.local/share/devin/cli/sessions.db`；额度：`~/Library/Application Support/{Devin,Windsurf}/User/globalStorage/state.vscdb`（桌面端启动时写入的套餐缓存，落款取自 `logs/` 目录名） |
 | MiniMax Code | Token：`~/.minimax/v2/sqlite/runtime-state.sqlite`（`local_runtime_token_usage`）；模型：同级 `observability/logs/runtime-*.log`；额度：macOS Keychain Token Plan Key + 官方 `coding_plan/remains` 接口（填 Key 后才查询） |
+
+### Gemini 多账户
+
+运行多个已登录的 Antigravity 实例后，Gemini 卡片会显示每个可识别账户的额度和更新时间。同一账户的多个窗口共用一行。暂时离线的账户最多保留一小时的上次成功读数。多个账户同时显示期间，只有账户各自的额度可以直接比较，共用的周期曲线暂停记录。
+
+如果不同 Gemini CLI 账户各有独立的日志目录，可在已有的 `~/.tokei/config.json` 中加入 `gemini_usage_profiles`。键是你想在卡片上看到的本机名称，值是该账户实际使用的日志目录。下例中的路径需要换成自己的路径。
+
+```json
+{
+  "gemini_usage_profiles": {
+    "工作": "~/profiles/work/.gemini/tmp",
+    "个人": "~/profiles/personal/.gemini/tmp"
+  }
+}
+```
+
+每次刷新会按所选时段统计目录内的 Token。多个账户共用的会话、未绑定目录及仅存于历史账本的用量归入“未归属”。账户名称和分项用量仅保存在本机。
+
 
 ## 对比 CodexBar
 
@@ -426,7 +451,7 @@ Tokei is a **macOS menu bar app** that tracks usage, cost, and quotas across **2
 
 **Features:** Real-time monitoring (30s refresh, seven menu bar styles, three density modes) · Cost estimation (317 models, OpenRouter pricing) · Dashboard (daily chart, weekly heatmap) · Time ranges (today/week/month/year) · Project-level tracking · Multi-device sync (Git-based, Mac + Linux) · Annual Wrapped · Keep awake · Sit reminder · Privacy-first (local usage logs, explicit quota controls) · [Compare with CodexBar](https://tokei.lanshuagent.com#compare)
 
-**Supported tools:** Claude Code, Codex CLI, Gemini CLI / Antigravity, Cursor, Zed, Sub2API, z.ai / GLM, Grok Build, Grok Bot, Doubao Work (cached Agent conversations and optional account quota), Qoder Desktop, QoderWork, Qoder CLI, Qoder CN, Hermes, ZCode, MiMoCode, OpenClaw, Pi Coding Agent CLI, Prime Agent, WorkBuddy, WorkBuddy Intl., CodeBuddy Code, DeepSeek Harness, OpenCode, Qwen Code, Kimi Code, Muse Code, Command Code, QwenWork, Devin, MiniMax Code
+**Supported tools:** Claude Code, Codex CLI, Skydive (macOS), Gemini CLI / Antigravity, Cursor, Zed, Sub2API, z.ai / GLM, Grok Build, Grok Bot, Doubao Work (cached Agent conversations and optional account quota), Qoder Desktop, QoderWork, Qoder CLI, Qoder CN, Hermes, ZCode, MiMoCode, DevEco Code, OpenClaw, Pi Coding Agent CLI, Prime Agent, WorkBuddy, WorkBuddy Intl., CodeBuddy Code, DeepSeek Harness, OpenCode, Qwen Code, Kimi Code, Muse desktop (macOS, opt-in via `/usage on`), Muse Code, Command Code, QwenWork, Devin, MiniMax Code
 
 For full documentation, visit [tokei.lanshuagent.com](https://tokei.lanshuagent.com).
 

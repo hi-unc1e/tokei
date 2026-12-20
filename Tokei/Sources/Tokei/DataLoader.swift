@@ -5,7 +5,7 @@ import TokeiUpdateSecurity
 
 final class DataLoader {
     struct ScriptResult {
-        var stdout: String
+        var stdoutData: Data
         var stderr: String
         var exitCode: Int32
         var elapsed: TimeInterval
@@ -597,16 +597,23 @@ final class DataLoader {
         return nil
     }
 
-    static func load(_ completion: @escaping (Usage?) -> Void) {
+    static func load(onAntigravity: @escaping (ProviderQuotaStat) -> Void, _ completion: @escaping (Usage?) -> Void) {
         DispatchQueue.global(qos: .utility).async {
-            let usage = runScript()
+            let usage = runScript(args: ["--json", "--no-sync-snapshot", "--stream-antigravity"]) { pipe in
+                UsageRefreshOutput.read(from: pipe) { data in
+                    guard let quota = try? JSONDecoder().decode(ProviderQuotaStat.self, from: data),
+                          quota.available, quota.accounts?.isEmpty == false else { return }
+                    DispatchQueue.main.async { onAntigravity(quota) }
+                }
+            }
             DispatchQueue.main.async { completion(usage) }
         }
     }
 
-    static func runScript(args: [String] = ["--json", "--no-sync-snapshot"]) -> Usage? {
+    static func runScript(args: [String] = ["--json", "--no-sync-snapshot"],
+                          readOutput: ((FileHandle) -> Data)? = nil) -> Usage? {
         // Large first-time indexes may need several minutes; cached UI remains available.
-        let result = runScriptRaw(args: args, timeout: 600)
+        let result = runScriptRaw(args: args, timeout: 600, readOutput: readOutput)
         guard !result.timedOut, result.exitCode == 0 else {
             fputs("Tokei script failed: exit=\(result.exitCode) timeout=\(result.timedOut)\n\(result.stderr)\n", stderr)
             logScriptFailure(
@@ -614,7 +621,7 @@ final class DataLoader {
             )
             return nil
         }
-        let data = Data(result.stdout.utf8)
+        let data = result.stdoutData
         do {
             guard var raw = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
             for key in raw.keys where key.hasPrefix("_") { raw.removeValue(forKey: key) }
@@ -808,8 +815,10 @@ final class DataLoader {
         )
     }
 
-    static func runScriptRaw(args: [String] = ["--json", "--no-sync-snapshot"], timeout: TimeInterval = 8) -> ScriptResult {
-        let deepSeekSessions = prepareDeepSeekHarnessSessions()
+    private static let watchdog = DispatchQueue(label: "com.tokei.collector.timeout", qos: .utility)
+
+    static func runScriptRaw(args: [String] = ["--json", "--no-sync-snapshot"], timeout: TimeInterval = 8,
+                             readOutput: ((FileHandle) -> Data)? = nil) -> ScriptResult {
         let proc = Process()
         if pythonPath == "/usr/bin/env" {
             proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
@@ -819,19 +828,28 @@ final class DataLoader {
             proc.arguments = ["-c", scriptLauncherPython, scriptPath] + args
         }
         var environment = ProcessInfo.processInfo.environment
-        environment["TOKEI_DSH_DECOMPRESSED_DIR"] = deepSeekSessions.path
-        let grokBotHelper = GrokBotHelperManager.resolvedHelperURL()?.path
-        environment["TOKEI_GROK_BOT_HELPER"] = grokBotHelper
-        environment["TOKEI_GROK_BOT_HELPER_BLOCKED"] =
-            grokBotHelper == nil || GrokBotHelperManager.isBackgroundAccessBlocked ? "1" : "0"
-        if let json = nativeClaudeQuotaJSON() {
-            environment["TOKEI_CLAUDE_QUOTA_JSON"] = json
+        let projectsOnly = args.first == "--projects"
+        let ledgerOnly = args.contains("--date-range")
+        if ledgerOnly {
+            // A date picker only reads the ledger. Never launch credential helpers or quota queries here.
+            environment = environment.filter { ["HOME", "PATH", "LANG", "LC_ALL", "TMPDIR"].contains($0.key) }
+            environment["TOKEI_AUTO_PRICING"] = "0"
         } else {
-            environment.removeValue(forKey: "TOKEI_CLAUDE_QUOTA_JSON")
+            let deepSeekSessions = prepareDeepSeekHarnessSessions()
+            environment["TOKEI_DSH_DECOMPRESSED_DIR"] = deepSeekSessions.path
+            let grokBotHelper = GrokBotHelperManager.resolvedHelperURL()?.path
+            environment["TOKEI_GROK_BOT_HELPER"] = grokBotHelper
+            environment["TOKEI_GROK_BOT_HELPER_BLOCKED"] =
+                grokBotHelper == nil || GrokBotHelperManager.isBackgroundAccessBlocked ? "1" : "0"
+            if !projectsOnly, let json = nativeClaudeQuotaJSON() {
+                environment["TOKEI_CLAUDE_QUOTA_JSON"] = json
+            } else {
+                environment.removeValue(forKey: "TOKEI_CLAUDE_QUOTA_JSON")
+            }
         }
-        let localOnly = args.contains("--local-only")
+        let localOnly = ledgerOnly || args.contains("--local-only")
         let openCodeGoLookup = args.contains("--json") &&
-            args.allSatisfy { $0 == "--json" || $0 == "--no-sync-snapshot" }
+            args.allSatisfy { $0 == "--json" || $0 == "--no-sync-snapshot" || $0 == "--stream-antigravity" }
         environment.removeValue(forKey: "TOKEI_OPENCODE_GO_API_KEY")
         environment.removeValue(forKey: "TOKEI_OPENCODE_GO_QUOTA")
         environment.removeValue(forKey: "TOKEI_OPENCODE_GO_REQUIRES_OVERRIDE")
@@ -839,7 +857,7 @@ final class DataLoader {
         if !openCodeGoLookup {
             environment["TOKEI_OPENCODE_GO_QUOTA"] = "0"
         }
-        if !localOnly {
+        if !localOnly && !projectsOnly {
             for (key, value) in ProviderCredentialStore.environmentOverrides() {
                 environment[key] = value
             }
@@ -865,17 +883,18 @@ final class DataLoader {
                 proc.terminate()
             }
         }
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: killer)
+        watchdog.asyncAfter(deadline: .now() + timeout, execute: killer)
 
-        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        let output = CollectorPipeReader.read(stdout: outPipe.fileHandleForReading,
+                                              stderr: errPipe.fileHandleForReading, readOutput: readOutput)
         proc.waitUntilExit()
         killer.cancel()
+        let didTimeOut = watchdog.sync { timedOut }
 
-        return ScriptResult(stdout: String(data: outData, encoding: .utf8) ?? "",
-                            stderr: String(data: errData, encoding: .utf8) ?? "",
+        return ScriptResult(stdoutData: output.stdout,
+                            stderr: String(data: output.stderr, encoding: .utf8) ?? "",
                             exitCode: proc.terminationStatus,
                             elapsed: Date().timeIntervalSince(started),
-                            timedOut: timedOut)
+                            timedOut: didTimeOut)
     }
 }

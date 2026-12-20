@@ -41,13 +41,11 @@ struct TrailProject: Codable, Identifiable {
 }
 
 struct ProjectTrailView: View {
-    @Binding var cached: [TrailProject]?
-    @State private var loading = false
+    @ObservedObject var store: ProjectTrailStore
+    var measuring = false
     @State private var query = ""
     @State private var lastFailedAt: Date?
     @AppStorage("pinnedProjects") private var pinnedRaw = ""
-
-    private var projects: [TrailProject] { cached ?? [] }
 
     private var pinned: Set<String> {
         Set(pinnedRaw.split(separator: "\n").map(String.init))
@@ -98,16 +96,21 @@ struct ProjectTrailView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let pins = pinned
+        LazyVStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 7) {
                 searchBar
-                Button { loadData() } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: Theme.fontSize(10), weight: .medium))
-                        .foregroundStyle(Theme.tTertiary)
-                        .frame(width: 24, height: 24)
-                        .background(Circle().fill(Color.primary.opacity(0.06)))
-                        .contentShape(Circle())
+                Button { store.load() } label: {
+                    if store.loading && store.index != nil {
+                        ProgressView().controlSize(.small).frame(width: 24, height: 24)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: Theme.fontSize(10), weight: .medium))
+                            .foregroundStyle(Theme.tTertiary)
+                            .frame(width: 24, height: 24)
+                            .background(Circle().fill(Color.primary.opacity(0.06)))
+                            .contentShape(Circle())
+                    }
                 }
                 .buttonStyle(.plain)
                 .tip(L("刷新"))
@@ -116,20 +119,21 @@ struct ProjectTrailView: View {
             if loading || cached == nil {
                 HStack { Spacer(); ProgressView().controlSize(.small); Spacer() }
                     .frame(height: 120)
-            } else if filtered.isEmpty {
-                HStack { Spacer(); Text(L("无匹配项目")).font(.system(size: Theme.fontSize(11))).foregroundStyle(Theme.tTertiary); Spacer() }
-                    .frame(height: 80)
-            } else {
-                let grouped = Dictionary(grouping: filtered, by: { group(for: $0) })
-                ForEach(Group.allCases, id: \.self) { g in
-                    if let items = grouped[g], !items.isEmpty {
+            } else if let index = store.index {
+                let display = index.display(query: query, pins: pins)
+                if display.groups.isEmpty {
+                    HStack { Spacer(); Text(L("无匹配项目")).font(.system(size: Theme.fontSize(11))).foregroundStyle(Theme.tTertiary); Spacer() }
+                        .frame(height: 80)
+                }
+                ForEach(TrailProjectIndex.Group.allCases, id: \.self) { g in
+                    if let items = display.groups[g], !items.isEmpty {
                         sectionHeader(groupLabel(g), dormant: g == .dormant)
                         ForEach(items) { p in
-                            projectRow(p)
+                            projectRow(p, isPinned: g == .pinned, daysAgo: display.ages[p.last_active])
                         }
                     }
                 }
-                footer
+                if !display.groups.isEmpty { footer(count: index.count, earliest: display.earliest) }
             }
         }
         .onAppear {
@@ -174,7 +178,7 @@ struct ProjectTrailView: View {
         .padding(.top, 4)
     }
 
-    func projectRow(_ p: TrailProject) -> some View {
+    func projectRow(_ p: TrailProject, isPinned: Bool, daysAgo: Int?) -> some View {
         HStack(spacing: 9) {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 5) {
@@ -198,7 +202,7 @@ struct ProjectTrailView: View {
                     statusBlock(s)
                 }
                 HStack(spacing: 6) {
-                    Text(Fmt.relativeDate(p.last_active))
+                    Text(Fmt.relativeDate(p.last_active, days: daysAgo))
                         .font(.system(size: Theme.fontSize(9))).foregroundStyle(Theme.tTertiary)
                     Text("·").foregroundStyle(Theme.tTertiary).font(.system(size: Theme.fontSize(9)))
                     Text("\(p.sessions) sessions")
@@ -213,7 +217,7 @@ struct ProjectTrailView: View {
                             .lineLimit(1)
                     }
                 }
-                if let ports = p.ports, !ports.isEmpty {
+                if let ports = store.ports[p.path] ?? p.ports, !ports.isEmpty {
                     ScrollView(.horizontal, showsIndicators: ports.count > 4) {
                         HStack(spacing: 5) {
                             ForEach(ports, id: \.self) { port in
@@ -242,12 +246,12 @@ struct ProjectTrailView: View {
             }
             Spacer(minLength: 4)
             Button { togglePin(p.path) } label: {
-                Image(systemName: pinned.contains(p.path) ? "star.fill" : "star")
+                Image(systemName: isPinned ? "star.fill" : "star")
                     .font(.system(size: Theme.fontSize(10), weight: .medium))
-                    .foregroundStyle(pinned.contains(p.path) ? Theme.qoder : Theme.tTertiary)
+                    .foregroundStyle(isPinned ? Theme.qoder : Theme.tTertiary)
             }
             .buttonStyle(.plain)
-            .tip(pinned.contains(p.path) ? L("取消置顶") : L("置顶"))
+            .tip(isPinned ? L("取消置顶") : L("置顶"))
         }
         .padding(.horizontal, 10).padding(.vertical, 8)
         .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -370,6 +374,7 @@ struct ProjectTrailView: View {
         case "hermes": return Theme.hermes
         case "zcode": return Theme.zcode
         case "mimocode": return Theme.mimocode
+        case "deveco": return Theme.deveco
         case "pi": return Theme.pi
         case "prime_agent": return Theme.primeAgent
         case "workbuddy": return Theme.workbuddy

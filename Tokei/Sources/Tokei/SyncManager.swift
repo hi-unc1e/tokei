@@ -258,6 +258,15 @@ final class SyncManager {
 
     @discardableResult
     static func setDoubaoWorkQuotaEnabled(_ enabled: Bool) -> Bool {
+        setLocalSwitch("doubaowork_quota_enabled", enabled)
+    }
+
+    @discardableResult
+    static func setMuseEnabled(_ enabled: Bool) -> Bool {
+        setLocalSwitch("muse_enabled", enabled)
+    }
+
+    private static func setLocalSwitch(_ key: String, _ enabled: Bool) -> Bool {
         withConfigLock {
             var dictionary: [String: Any] = [:]
             if FileManager.default.fileExists(atPath: configPath.path) {
@@ -267,7 +276,7 @@ final class SyncManager {
                 }
                 dictionary = object
             }
-            dictionary["doubaowork_quota_enabled"] = enabled
+            dictionary[key] = enabled
             try writeConfigDictionary(dictionary)
             return true
         } ?? false
@@ -287,13 +296,17 @@ final class SyncManager {
         return setConfigValue(enabled, forKey: "\(provider)_quota_enabled")
     }
 
-    static func providerSetting(_ key: String) -> String? {
-        guard providerSettingKeys.contains(key),
-              let data = try? Data(contentsOf: configPath),
-              let dictionary = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let value = dictionary[key] as? String else { return nil }
-        let cleaned = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        return cleaned.isEmpty ? nil : cleaned
+    static func providerSettings() -> [String: String] {
+        guard let data = try? Data(contentsOf: configPath),
+              let dictionary = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
+        var settings: [String: String] = [:]
+        for key in providerSettingKeys {
+            if let value = dictionary[key] as? String {
+                let cleaned = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleaned.isEmpty { settings[key] = cleaned }
+            }
+        }
+        return settings
     }
 
     @discardableResult
@@ -496,6 +509,7 @@ final class SyncManager {
             mergeRanges(&u.hermes.ranges, peer.usage.hermes.ranges, pairs)
             mergeRanges(&u.zcode.ranges, peer.usage.zcode.ranges, pairs)
             mergeRanges(&u.mimocode.ranges, peer.usage.mimocode.ranges, pairs)
+            mergeRanges(&u.deveco.ranges, peer.usage.deveco.ranges, pairs)
             mergeRanges(&u.openclaw.ranges, peer.usage.openclaw.ranges, pairs)
             mergeRanges(&u.pi.ranges, peer.usage.pi.ranges, pairs)
             mergeRanges(&u.prime_agent.ranges, peer.usage.prime_agent.ranges, pairs)
@@ -851,6 +865,29 @@ final class SyncManager {
         dst.sort { $0.cost > $1.cost }
     }
 
+    private static func mergeServiceTiers(_ dst: inout TokenModelStat, _ src: TokenModelStat) {
+        // Old peers report only a total. Do not infer speed from their unit prices.
+        func tiers(_ row: TokenModelStat) -> [CodexServiceTier] {
+            row.serviceTiers ?? [CodexServiceTier(tier: "unknown", long_context: false,
+                fallback: true, requests: 0, cost: row.cost, pin: 0, pout: 0, pcr: 0)]
+        }
+        var merged = tiers(dst)
+        for tier in tiers(src) {
+            if let i = merged.firstIndex(where: { $0.sameRate(as: tier) }) {
+                merged[i].requests += tier.requests
+                merged[i].cost += tier.cost
+            } else {
+                merged.append(tier)
+            }
+        }
+        dst.serviceTiers = merged
+        if merged.count > 1 {
+            dst.pin = 0
+            dst.pout = 0
+            dst.pcr = 0
+        }
+    }
+
     private static func mergeTokenModels(_ dst: inout [TokenModelStat], _ src: [TokenModelStat]) {
         for m in src {
             let index: Int?
@@ -860,6 +897,9 @@ final class SyncManager {
                 index = dst.firstIndex { $0.modelId == nil && $0.name == m.name }
             }
             if let idx = index {
+                if dst[idx].serviceTiers != nil || m.serviceTiers != nil {
+                    mergeServiceTiers(&dst[idx], m)
+                }
                 dst[idx].in += m.in
                 dst[idx].out += m.out
                 dst[idx].cr += m.cr
@@ -869,7 +909,7 @@ final class SyncManager {
                 dst[idx].credits += m.credits
                 dst[idx].cost_cny = (dst[idx].cost_cny ?? 0) + (m.cost_cny ?? 0)
                 // 本机这条没带单价（旧版采集器）而对端带了，就用对端的，免得合并后单价消失
-                if dst[idx].pin == 0 && dst[idx].pout == 0 && (m.pin > 0 || m.pout > 0) {
+                if dst[idx].serviceTiers == nil && dst[idx].pin == 0 && dst[idx].pout == 0 && (m.pin > 0 || m.pout > 0) {
                     dst[idx].pin = m.pin
                     dst[idx].pout = m.pout
                     dst[idx].pcr = m.pcr
@@ -1280,7 +1320,7 @@ final class SyncManager {
         }
     }
 
-    func synchronize(snapshotCommand: SyncCommand,
+    func synchronize(makeSnapshotCommand: @escaping (String, String) -> SyncCommand,
                      completion: @escaping (GitSyncResult) -> Void) {
         guard let cfg = config else {
             completion(GitSyncResult(code: .invalidConfiguration, output: L("同步配置不可用")))
@@ -1292,19 +1332,23 @@ final class SyncManager {
         }
         let dir = Self.resolvedSyncDir(cfg)
         let gitDirectory = (dir as NSString).appendingPathComponent(".git")
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: gitDirectory, isDirectory: &isDirectory),
-              isDirectory.boolValue else {
-            completion(GitSyncResult(
-                code: .invalidRepository,
-                output: L("同步目录不是普通 Git 仓库：%@", dir)
-            ))
-            return
-        }
-        let lockPath = (gitDirectory as NSString).appendingPathComponent("tokei-sync.lock")
-        let script = Self.transactionScript(snapshotCommand: snapshotCommand, deviceID: deviceID)
-        let transactionTimeout = String(Int(max(1, min(snapshotCommand.transactionTimeout, 3600))))
         DispatchQueue.global(qos: .utility).async {
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: gitDirectory, isDirectory: &isDirectory),
+                  isDirectory.boolValue else {
+                DispatchQueue.main.async {
+                    completion(GitSyncResult(
+                        code: .invalidRepository,
+                        output: L("同步目录不是普通 Git 仓库：%@", dir)
+                    ))
+                }
+                return
+            }
+            // Preparing the snapshot can enumerate the Claude desktop quota cache.
+            let snapshotCommand = makeSnapshotCommand(deviceID, dir)
+            let lockPath = (gitDirectory as NSString).appendingPathComponent("tokei-sync.lock")
+            let script = Self.transactionScript(snapshotCommand: snapshotCommand, deviceID: deviceID)
+            let transactionTimeout = String(Int(max(1, min(snapshotCommand.transactionTimeout, 3600))))
             let proc = Process()
             let outputPipe = Pipe()
             if let supervisorExecutable = snapshotCommand.supervisorExecutable {

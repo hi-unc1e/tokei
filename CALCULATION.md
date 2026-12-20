@@ -9,7 +9,7 @@ Tokei 主要读取本地 AI 工具日志，统计 token 用量与成本。额度
 | 工具 | 日志路径 | 格式 |
 |------|---------|------|
 | Claude Code | `~/.claude/*/*.jsonl` | JSONL, `type=assistant` 行含 `message.usage` |
-| Gemini / Antigravity CLI | `~/.gemini/antigravity-cli/conversations/*.db`、`~/.gemini/*/chats/session-*.json`、`${T3CODE_HOME:-~/.t3}/userdata/providers/antigravity/*/antigravity-acp/conversations/*.db` | SQLite (`gen_metadata` protobuf) / JSON (`messages[].tokens`) |
+| Gemini / Antigravity CLI | `~/.gemini/antigravity-cli/conversations/*.db`、`~/.gemini/*/chats/session-*.json`、`${T3CODE_HOME:-~/.t3}/userdata/providers/antigravity/*/antigravity-acp/conversations/*.db`、Orca 应用数据目录下的 `agy-sessions/*/conversations/*.db` | SQLite (`gen_metadata` protobuf) / JSON (`messages[].tokens`) |
 | Grok Build | `${GROK_HOME:-~/.grok}/logs/unified.jsonl`、`sessions/*/*/{summary,signals,usage}.json`、`agent-host*/sessions/*/usage.json` | 逐调用事件、会话指标和逐轮用量 |
 | Grok Bot | `~/Library/Application Support/Grok Bot/sand-client-persistence/*.blob` | JSON 快照；会话、消息、响应、工具调用、时间 |
 | Qoder Desktop | `~/Library/Application Support/Qoder/SharedClientCache/cache/db/local.db` | SQLite, `chat_message.token_info` / `model_info` |
@@ -28,6 +28,7 @@ Tokei 主要读取本地 AI 工具日志，统计 token 用量与成本。额度
 | Qwen Code | `${QWEN_RUNTIME_DIR:-~/.qwen}/usage/token-usage-*.jsonl` + `~/.qwen/usage_record.jsonl` | JSONL,逐请求记录 + 会话汇总 |
 | 千问办公（QwenWork） | `~/.qwenworkcn/mcp-adaptor.config` + `.status.json` 文件元数据 + 官方桌面端 `127.0.0.1` MCP | JSON-RPC，`qw_query` / `qwenwork.usage`（默认关闭） |
 | Kimi Code | `${KIMI_CODE_HOME:-~/.kimi-code}/sessions/*/*/agents/*/wire.jsonl`；兼容旧版 `${KIMI_SHARE_DIR:-~/.kimi}/sessions/*/*/wire.jsonl` | JSONL, protocol 1.5 `usage.record` / protocol 1 `StatusUpdate.token_usage` |
+| Muse 桌面版（macOS） | `~/Library/Caches/com.meta.endo/HatchEmbedDurableCache/chat-main-transcript.json` | 主聊天已完成回复中的 `[usage]` 和客户端计时，默认关闭 |
 | Muse Code | `${TOKEI_MUSE_DIR:-~/.local/share/muse}/sessions/*/*/*/session.jsonl` | JSONL, `model_completed` 事件 `usage` + `model` |
 | Command Code | `${TOKEI_CMDCODE_DIR:-~/.commandcode}/projects/*/*.jsonl` | JSONL, assistant message 顶层 `usage` + `costUsd` |
 | GitHub Copilot | `${TOKEI_COPILOT_DIR:-~/.copilot}/session-state/*/events.jsonl`（兼容 SQLite `assistant_usage_events`） | JSONL, `session.shutdown` 的 `modelMetrics` + `totalPremiumRequests` |
@@ -130,6 +131,14 @@ protocol 1.5 为每个 Agent 单独保存 `agents/<agent>/wire.jsonl`。Tokei �
 仍递归展开主 wire 中的 `SubagentEvent`，且不扫描旧 `session/subagents`，避免重复。
 新格式提供权威 `model`，可展示模型明细；两种格式都不持久化实际成本，因此 Kimi Code
 卡片不展示推测的 API 成本。
+
+**Muse 桌面版**（与 Muse Code 分开）
+
+- 在 Tokei 启用 Muse，再到 Muse 主聊天发送 `/usage on`。只计入回复末尾 `source=provider` 的 `context_tokens + response_tokens`。上下文可能包含前面多轮内容，每次请求按 Muse 回报的数字单独计入。
+- 根据 Muse 对 `/usage on`、`/usage off` 的确认、`/status` 的 usage 字段和有效回复判断最近一次开关状态。按主聊天来源的散列值分别保存，重新加载历史或缓存滚动不会让已经确认的开关失效。指令本身不计入 Token。
+- 本机按消息 ID 的散列值去重，历史库保留统计字段和时间，不保存聊天正文，不参加设备同步。Muse 的近期缓存滚动清理后，已采集的明细仍可查询。开启前没有明细或两次采集之间已被清理的回复无法回填。单独展示的 `/status` 累计快照不参与分时汇总。
+- 平均输出速度为有效回复的输出 Token 总数除以这些回复从首个到末个 Token 的接收总秒数。排除少于 20 Token、时长不超过 0.2 秒或超过 30 分钟、超过 3,000 tok/s、时序异常及明显缓冲的样本。首字延迟单独按发送至首次接收的有效时间取中位数。
+- 采集只读取本机主聊天缓存，无需控制 Muse 窗口。上下文占用比例和累计 Token 都不能换算成订阅剩余额度。
 
 **Muse Code** — `model_completed` 事件字段独立，与 Codex 同口径:
 - 输入 = `usage.input_tokens - usage.cached_tokens`（`input_tokens` 已包含缓存）
@@ -292,10 +301,10 @@ hit% = cached / input × 100
 
 ## 4. 成本估算
 
-### 定价来源(三级查找)
+### 定价来源
 
 ```
-优先级: pricing_overrides.json > pricing.json > _DEFAULT_PRICES(内置兜底)
+优先级: 用户自定义价格 > OpenAI 已核实价格 > 内置修正 > pricing.json > _DEFAULT_PRICES(内置兜底)
 ```
 
 - `pricing.json` — 从 OpenRouter API 同步(`--update-prices`),每 1M token 美元单价
@@ -380,10 +389,24 @@ cost = (input - cached)/1M × price_in
      + output/1M × price_out
 ```
 
-高上下文加价(input > 272K tokens):
-- 输入价 × 2
-- 缓存价 × 2
-- 输出价 × 1.5
+每个请求单独选价。优先使用用量记录中的 `service_tier`，否则取同一线程之前最近一次
+`thread_settings_applied` 中的 `thread_settings.service_tier`。其中 `priority` 和
+`fast` 对应 Fast，`ultrafast` 对应 Ultrafast，`default` 和 `standard` 对应 Standard。
+缺失或无法识别的速度标为「速度未知」，按基础价估算。不会用当前配置或生成速度推算历史设置。
+所选速度只用于估算 API 等价费用，服务端实际处理档位和订阅扣费可能不同。
+
+按单次请求的完整输入量（含缓存）判断长上下文，优先采用该档位的官方阈值和单价。
+没有对应的加速价时使用基础价，用户自定义价格优先。官方表中只有统一价格的模型不额外加价。缺少官方分档数据时沿用离线估算规则，
+即输入超过 272K 时输入和缓存读单价乘以 2，输出单价乘以 1.5。Luna Reserve 单独计价。
+
+macOS 和 Windows 版展开「按模型」后，单一档位显示速度和请求数，多个档位按行列出请求数与费用。
+色条按请求数分段，斜纹表示长上下文。没有请求数的记录不参与分段。
+悬停或用键盘聚焦可查看单价，点击或按回车、空格可固定，按 Esc 关闭。
+Windows 版在当前窗口内显示价格浮层，左右空间不足时改在上方或下方显示。
+极小窗口中，如果完整价目表会遮挡当前行，浮层只显示当前档位。按 Esc 先关闭浮层，再按一次收起快捷面板。
+采集器 revision 38 会在长上下文档位附上计价阈值，旧快照缺少阈值时不显示该提示。
+Codex parser 10 会重读可用日志。只剩旧账本的用量保留原始费用，
+不补造速度或请求数。
 
 ### Gemini CLI 成本公式
 
@@ -639,7 +662,7 @@ session_total = input + output + cache_read + cache_write
 - 周期 Token 与 API 成本仅统计本机 Antigravity conversation DB 的生成事件，排除 Gemini CLI JSON/JSONL。按会话与事件身份去重，以秒级时间戳精确截取 `[周期开始, min(周期结束, 当前秒 + 1))`。
 - 输入计数已含缓存读取，Token 总数为 `input + output + thoughts`，缓存不再重复相加。费用沿用各事件模型的当前价格。
 - `antigravity_quota_usage.json` 仅保留事件身份哈希、时间、模型与 Token 元数据，独立于合并 Gemini 账本，避免重复计入全局统计；源数据清理后仍可重算最近约一年的周期，价格更新也可重新计价。
-- 整周期容量估算为 `本机已记录 Token / 已用额度百分比 × 100`，API 成本同理。这是按已记录模型组合折算的满额度容量，额度读数为账号级，本机用量不代表账号在其他设备上的完整用量。
+- 「额度用满时本机约」按 `本机已记录 Token / 账号已用额度百分比 × 100` 折算，API 成本同理。假设本机在当期的消耗占比和模型组合保持稳定。跨设备无法核验同一账号时，即使选择「全部」也仅预测本机的贡献，其他设备的消耗不计入这项预测。
 - Antigravity 有非零有效额度读数和已记录用量就直接估算，不设 3% 起算门槛；读数过期、用量为零或结果超出数值范围时不显示估算。无法归属的非零用量仅使已记录用量标注为近似，不关闭整个额度池的预测；零 Token 记录不影响完整性。不同周额度池的百分比互不合并。
 
 ### 菜单栏与托盘 Token 用量

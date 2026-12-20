@@ -37,6 +37,9 @@ struct ClaudeModelStat: Codable, Identifiable {
 /// o/g/th 是算出它们的累加值（输出 token、生成秒数、TTFT 细分桶直方图），合并多台设备时据此重算。
 /// 用不可变的引用类型：Usage 里有一百多处 perf，做成值类型会把本来就很大的 Usage 再撑大。
 final class PerfStat: Codable, Equatable {
+    private enum CodingKeys: String, CodingKey { case tps, ttft, n, o, g, tn, th, models, en, estimated }
+    private let indexLock = NSLock()
+    private var normalizedModels: [String: PerfModelStat]?
     let tps: Double
     let ttft: Double?
     let n: Int
@@ -68,9 +71,15 @@ final class PerfStat: Codable, Equatable {
     /// 按模型行的显示名找这一行的速度。两边名字出自同一套归并规则，但同一模型的大小写、
     /// 标点写法可能不完全一样（GLM-5.3 / glm 5.3），对不上时只比字母和数字。
     func model(named name: String) -> PerfModelStat? {
-        if let exact = models?[name] { return exact }
-        let key = Self.matchKey(name)
-        return models?.first { Self.matchKey($0.key) == key }?.value
+        guard let models, !models.isEmpty else { return nil }
+        if let exact = models[name] { return exact }
+        indexLock.lock()
+        defer { indexLock.unlock() }
+        if normalizedModels == nil {
+            normalizedModels = Dictionary(models.map { (Self.matchKey($0.key), $0.value) },
+                                          uniquingKeysWith: { first, _ in first })
+        }
+        return normalizedModels?[Self.matchKey(name)]
     }
 
     static func matchKey(_ name: String) -> String {
@@ -252,6 +261,14 @@ struct CodexRange: Codable {
         cost = try c.decodeIfPresent(Double.self, forKey: .cost) ?? 0
         sessions = try c.decodeIfPresent(Int.self, forKey: .sessions) ?? 0
         models = try c.decodeIfPresent([TokenModelStat].self, forKey: .models) ?? []
+        // A peer without the latest catalog may still send bare GPT IDs. Normalize only
+        // Codex numeric GPT versions and leave custom provider prefixes intact.
+        for i in models.indices {
+            guard let id = models[i].modelId?.lowercased(), id.hasPrefix("gpt-"),
+                  id.range(of: #"^gpt-\d+(?:\.\d+)?(?:-[a-z0-9]+)*$"#, options: .regularExpression) != nil
+            else { continue }
+            models[i].modelId = "openai/" + id
+        }
         perf = try? c.decodeIfPresent(PerfStat.self, forKey: .perf)
     }
 }
@@ -282,6 +299,26 @@ struct CodexRanges: Codable {
     }
 }
 
+/// Exact Codex plan_type values. Other plans (including edu_pro) must not
+/// inherit a personal Pro tier just because their identifiers contain "pro".
+enum CodexSubscription: String {
+    case plus
+    case pro100 = "prolite"
+    case pro200 = "pro"
+    case pro500 = "promax"
+    case businessPremium = "self_serve_business_prolite"
+
+    var label: String {
+        switch self {
+        case .plus: return "Plus"
+        case .pro100: return "Pro 100"
+        case .pro200: return "Pro 200"
+        case .pro500: return "Pro 500"
+        case .businessPremium: return "Business Premium"
+        }
+    }
+}
+
 struct CodexStat: Codable {
     var ranges: CodexRanges
     var reserveRanges: CodexRanges?
@@ -295,6 +332,14 @@ struct CodexStat: Codable {
     var pw_stale: Bool?
     var plan: String?
     var reset_cards: CodexResetCards?
+
+    var subscription: CodexSubscription? {
+        guard let plan else { return nil }
+        return CodexSubscription(rawValue: plan.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
+    // https://help.openai.com/en/articles/20001745-using-skydive-on-your-mac
+    var excludesSkydive: Bool { subscription == .plus }
 
     var hasQuotaData: Bool {
         p5 != nil || pw != nil || reserveQuota != nil || (reset_cards?.count ?? 0) > 0
@@ -385,8 +430,14 @@ struct GeminiRanges: Codable {
     }
 }
 
+struct GeminiProfileUsage: Codable {
+    var label: String?
+    var tokens: [String: Int]
+}
+
 struct GeminiStat: Codable {
     var ranges: GeminiRanges
+    var profiles: [GeminiProfileUsage]?
 }
 
 struct GrokRange: Codable {
@@ -712,6 +763,33 @@ struct HermesRange: Codable {
     var models: [TokenModelStat] = []
     var perf: PerfStat? = nil
 }
+/// Codex speed selected in the local log, priced separately for each context length.
+struct CodexServiceTier: Codable, Equatable {
+    let tier: String
+    let long_context: Bool
+    let fallback: Bool
+    var requests: Int
+    var cost: Double
+    let pin: Double
+    let pout: Double
+    let pcr: Double
+    var threshold: Int? = nil
+
+    // Rates identify a row across refreshes even as request counts and costs grow.
+    struct Rate: Hashable {
+        let speed: String
+        let longContext, fallback: Bool
+        let input, output, cached: Double
+        let threshold: Int?
+    }
+    var rate: Rate {
+        Rate(speed: tier, longContext: long_context, fallback: fallback,
+             input: pin, output: pout, cached: pcr, threshold: threshold)
+    }
+
+    func sameRate(as other: Self) -> Bool { rate == other.rate }
+}
+
 struct TokenModelStat: Codable, Identifiable {
     var modelId: String?
     var name: String
@@ -729,6 +807,7 @@ struct TokenModelStat: Codable, Identifiable {
     var pcr: Double = 0
     /// 这个模型没有公开价、按别的模型估算成本时，参照的那个模型名。
     var pref: String? = nil
+    var serviceTiers: [CodexServiceTier]?
     var id: String { modelId ?? name }
 
     init(from decoder: Decoder) throws {
@@ -748,10 +827,12 @@ struct TokenModelStat: Codable, Identifiable {
         pout = try c.decodeIfPresent(Double.self, forKey: .pout) ?? 0
         pcr = try c.decodeIfPresent(Double.self, forKey: .pcr) ?? 0
         pref = try c.decodeIfPresent(String.self, forKey: .pref)
+        serviceTiers = try c.decodeIfPresent([CodexServiceTier].self, forKey: .serviceTiers)
     }
 
     private enum CodingKeys: String, CodingKey {
         case modelId = "model_id"
+        case serviceTiers = "service_tiers"
         case name, tokens, `in`, out, cr, cw, reason, cost, cost_cny, pin, pout, pcr, pref
         case credits
     }
@@ -1068,6 +1149,31 @@ struct ProviderQuotaStat: Codable {
     var status: String?
     var plan: String?
     var account: String?
+    var account_id: String?
+    var accounts: [ProviderQuotaStat]?
+    var mixed_since: Int?
+
+    var hasMixedUsage: Bool { mixed_since != nil || (accounts?.count ?? 0) > 1 }
+
+    /// Never store labels or session credentials in the local timeline.
+    var historyID: String? {
+        guard let account, !account.isEmpty, let id = account_id, id.utf8.count == 64,
+              id.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return nil }
+        return id
+    }
+
+    func antigravityHistory(at date: Date = Date()) -> [String: Double] {
+        var readings: [String: Double] = [:]
+        for item in accounts ?? [self] {
+            let id = item.historyID
+            guard id != nil || (!hasMixedUsage && item.account == nil) else { continue }
+            for (key, value) in item.remainingByWindow(at: date)
+                where key.hasPrefix("antigravity-") && key.hasSuffix("-weekly") {
+                readings[id.map { $0 + ":" + key } ?? key] = value
+            }
+        }
+        return readings
+    }
     var windows: [ProviderQuotaWindow] = []
     var details: [ProviderQuotaDetail] = []
     var usage: TokenUsageStat? = nil
@@ -1078,7 +1184,7 @@ struct ProviderQuotaStat: Codable {
 
     /// Only current, known quota readings may become history points.
     func remainingByWindow(at date: Date = Date()) -> [String: Double] {
-        guard available, !stale else { return [:] }
+        guard available, !stale, (accounts?.count ?? 0) < 2 else { return [:] }
         let now = Int(date.timeIntervalSince1970)
         return windows.reduce(into: [:]) { result, window in
             guard !window.id.isEmpty, window.usage_known,
@@ -1096,6 +1202,9 @@ struct ProviderQuotaStat: Codable {
         status = try? c.decodeIfPresent(String.self, forKey: .status)
         plan = try? c.decodeIfPresent(String.self, forKey: .plan)
         account = try? c.decodeIfPresent(String.self, forKey: .account)
+        account_id = try? c.decodeIfPresent(String.self, forKey: .account_id)
+        mixed_since = try? c.decodeIfPresent(Int.self, forKey: .mixed_since)
+        accounts = try? c.decodeIfPresent([ProviderQuotaStat].self, forKey: .accounts)
         windows = (try? c.decodeIfPresent([ProviderQuotaWindow].self, forKey: .windows)) ?? []
         details = (try? c.decodeIfPresent([ProviderQuotaDetail].self, forKey: .details)) ?? []
         usage = try? c.decodeIfPresent(TokenUsageStat.self, forKey: .usage)
@@ -1141,6 +1250,119 @@ struct GrokBotStat: Codable {
         ranges = (try? c.decodeIfPresent(QoderRanges.self, forKey: .ranges)) ?? .empty
         quota = (try? c.decodeIfPresent(ProviderQuotaStat.self, forKey: .quota))
             ?? ProviderQuotaStat()
+    }
+}
+
+struct MuseRange: Codable {
+    var input = 0
+    var output = 0
+    var count = 0
+    var speed_count = 0
+    var tps: Double?
+    var ttft: Double?
+    var tokens: Int { input + output }
+}
+
+struct MuseStat: Codable {
+    var ranges: [String: MuseRange] = [:]
+    var scope: String?
+    var available: Bool?
+    var usage_off: Bool?
+    var snapshot_total: Int?
+    var snapshot_time: Int?
+
+    func get(_ key: RangeKey) -> MuseRange { ranges[key.rawValue] ?? .init() }
+}
+
+struct SkydiveRange: Codable {
+    var sessions = 0
+    var tasks = 0
+    var seconds: Double = 0
+
+    var duration: String {
+        guard seconds.isFinite, seconds >= 0, seconds < 1e11 else { return "—" }
+        if seconds > 0 && seconds < 1 { return "<1s" }
+        return Fmt.duration(Int(seconds.rounded()) * 1000)
+    }
+}
+
+struct SkydiveStat: Codable {
+    var ranges: [String: SkydiveRange] = [:]
+    var cycle_reset: Int?
+    var cycle_seconds: Double?
+    var partial: Bool?
+
+    var hasActivity: Bool {
+        ranges.values.contains { $0.sessions > 0 || $0.tasks > 0 }
+    }
+
+    func get(_ key: RangeKey) -> SkydiveRange { ranges[key.rawValue] ?? .init() }
+
+    // No standalone pool. An expired Codex reading can lack a reset and
+    // default to zero used. That is not evidence of a fresh shared allowance.
+    func sharedWeek(_ codex: CodexStat, now: Date = Date()) -> (remaining: Double, reset: Int)? {
+        // A Plus account can report a valid Codex quota even though it
+        // cannot use Skydive. Local history can outlive a plan change.
+        guard !codex.excludesSkydive,
+              let used = codex.pw, (0...100).contains(used), codex.pw_stale != true,
+              let reset = codex.rw, Double(reset) > now.timeIntervalSince1970,
+              Double(reset) <= now.timeIntervalSince1970 + 604800 else { return nil }
+        return (100 - used, reset)
+    }
+}
+
+enum SkydiveSpeed: String, CaseIterable {
+    case standard, fastest
+
+    // Use the old picker only as a speed preference until the new key is set.
+    // An old manually selected tier must never override the current account.
+    static func legacyDefault(_ defaults: UserDefaults = .standard) -> Self {
+        defaults.string(forKey: "skydiveEstimateBasis") == "fastest" ? .fastest : .standard
+    }
+
+    var pro500Hours: Double { self == .fastest ? 2.7 : 25 }
+
+    var label: String {
+        let name = self == .fastest ? "Fastest" : L("默认")
+        return name + " · " + L("%@h/周", String(format: "%g", pro500Hours))
+    }
+}
+
+/// Full-week equivalents if the entire shared allowance is spent on Skydive.
+/// https://openai.com/index/meet-skydive/
+struct SkydiveBasis {
+    let plan: CodexSubscription?
+    let speed: SkydiveSpeed
+
+    var allowsSpeedSelection: Bool { plan == .pro500 }
+
+    private var weeklyHours: Double? {
+        switch plan {
+        case .pro100, .businessPremium: return 5
+        case .pro200: return 10
+        case .pro500: return speed.pro500Hours
+        case .plus, nil: return nil
+        }
+    }
+
+    var label: String {
+        guard let plan else { return L("默认速度 · 5–25h/周") }
+        guard let weeklyHours else { return plan.label }
+        let detail = allowsSpeedSelection ? speed.label : L("%@h/周", String(format: "%g", weeklyHours))
+        return plan.label + " · " + detail
+    }
+
+    func estimate(seconds: Double) -> String? {
+        guard seconds.isFinite, seconds > 0, seconds <= 604800 else { return nil }
+        func percent(_ hours: Double) -> String {
+            let value = seconds / (hours * 36)
+            return value < 0.1 ? "<0.1" : String(format: "%.1f", value)
+        }
+        if let weeklyHours { return "\(percent(weeklyHours))%" }
+        // Only a missing tier can use the default-speed range.
+        guard plan == nil else { return nil }
+        let low = percent(25), high = percent(5)
+        return low == high ? "\(low)%" : "\(low)–\(high)%"
     }
 }
 
@@ -1416,6 +1638,7 @@ struct Usage: Codable {
     @Boxed var gemini: GeminiStat
     @Boxed var grok: GrokStat
     @Boxed var grokBot: GrokBotStat
+    @Boxed var skydive: SkydiveStat
     @Boxed var doubaoWork: DoubaoWorkStat
     @Boxed var qoderwork: QoderStat
     @Boxed var qoder: QoderIdeStat
@@ -1425,6 +1648,8 @@ struct Usage: Codable {
     @Boxed var hermes: HermesStat
     @Boxed var zcode: TokenUsageStat
     @Boxed var mimocode: TokenUsageStat
+    /// DevEco Code（华为鸿蒙 AI Agent，OpenCode 分支），与 MiMoCode 同格式、单独统计。
+    @Boxed var deveco: TokenUsageStat
     @Boxed var openclaw: OpenClawStat
     @Boxed var pi: TokenUsageStat
     @Boxed var prime_agent: TokenUsageStat
@@ -1436,6 +1661,7 @@ struct Usage: Codable {
     @Boxed var qwencode: TokenUsageStat
     @Boxed var qwenwork: QwenWorkQuota
     @Boxed var kimicode: KimiCodeStat
+    @Boxed var muse: MuseStat
     @Boxed var musecode: TokenUsageStat
     @Boxed var cmdcode: TokenUsageStat
     @Boxed var copilot: TokenUsageStat
@@ -1450,7 +1676,8 @@ struct Usage: Codable {
     enum CodingKeys: String, CodingKey {
         case claude, codex, gemini, grok, grokBot = "grok_bot"
         case doubaoWork = "doubaowork"
-        case qoder, qoderwork, qodercli, qodercliCN = "qodercli_cn", hermes, zcode, mimocode
+        case skydive, muse
+        case qoder, qoderwork, qodercli, qodercliCN = "qodercli_cn", hermes, zcode, mimocode, deveco
         case openclaw, pi, workbuddy, workbuddyAI = "workbuddy_ai"
         case codebuddy
         case deepseekHarness = "deepseek_harness", opencode, qwencode
@@ -1464,6 +1691,8 @@ struct Usage: Codable {
         gemini = try c.decode(GeminiStat.self, forKey: .gemini)
         grok = try c.decode(GrokStat.self, forKey: .grok)
         grokBot = try c.decodeIfPresent(GrokBotStat.self, forKey: .grokBot) ?? .empty
+        muse = (try? c.decodeIfPresent(MuseStat.self, forKey: .muse)) ?? .init()
+        skydive = (try? c.decodeIfPresent(SkydiveStat.self, forKey: .skydive)) ?? .init()
         doubaoWork = (try? c.decodeIfPresent(DoubaoWorkStat.self, forKey: .doubaoWork)) ?? .init()
         qoderwork = (try? c.decodeIfPresent(QoderStat.self, forKey: .qoderwork))
             ?? QoderStat(ranges: .empty, model: nil)
@@ -1476,6 +1705,7 @@ struct Usage: Codable {
         hermes = try c.decode(HermesStat.self, forKey: .hermes)
         zcode = try c.decodeIfPresent(TokenUsageStat.self, forKey: .zcode) ?? TokenUsageStat(ranges: .empty)
         mimocode = try c.decodeIfPresent(TokenUsageStat.self, forKey: .mimocode) ?? TokenUsageStat(ranges: .empty)
+        deveco = try c.decodeIfPresent(TokenUsageStat.self, forKey: .deveco) ?? TokenUsageStat(ranges: .empty)
         openclaw = try c.decode(OpenClawStat.self, forKey: .openclaw)
         pi = try c.decodeIfPresent(TokenUsageStat.self, forKey: .pi) ?? TokenUsageStat(ranges: .empty)
         prime_agent = try c.decodeIfPresent(TokenUsageStat.self, forKey: .prime_agent) ?? TokenUsageStat(ranges: .empty)
@@ -1497,6 +1727,54 @@ struct Usage: Codable {
         zed = try c.decodeIfPresent(ProviderQuotaStat.self, forKey: .zed) ?? ProviderQuotaStat()
         sub2api = try c.decodeIfPresent(ProviderQuotaStat.self, forKey: .sub2api) ?? ProviderQuotaStat()
         zai = try c.decodeIfPresent(ProviderQuotaStat.self, forKey: .zai) ?? ProviderQuotaStat()
+    }
+}
+
+/// Foundation formatters are safe to share on supported macOS versions once configured.
+private final class PanelLabelFormatters {
+    static let shared = PanelLabelFormatters()
+
+    struct Formats {
+        let locale = Locale.current
+        let calendar = Calendar.current
+        let zone = NSTimeZone.default
+        let timestamp = DateFormatter()
+        let day = DateFormatter()
+        let count = NumberFormatter()
+
+        init() {
+            timestamp.timeZone = zone
+            timestamp.dateFormat = "MM-dd HH:mm"
+            day.timeZone = zone
+            day.dateFormat = "MM-dd"
+            count.numberStyle = .decimal
+            count.groupingSeparator = ","
+            count.usesGroupingSeparator = true
+        }
+    }
+
+    private let lock = NSLock()
+    private var formats: Formats?
+
+    private init() {
+        // A change to the user's hour-cycle preference can leave the locale identifier unchanged.
+        _ = NotificationCenter.default.addObserver(forName: NSLocale.currentLocaleDidChangeNotification,
+                                                   object: nil, queue: nil) { [weak self] _ in
+            guard let self else { return }
+            self.lock.lock()
+            self.formats = nil
+            self.lock.unlock()
+        }
+    }
+
+    func current() -> Formats {
+        lock.lock()
+        defer { lock.unlock() }
+        if let formats, formats.zone == NSTimeZone.default,
+           formats.locale == .current, formats.calendar == .current { return formats }
+        let current = Formats()
+        formats = current
+        return current
     }
 }
 
@@ -1525,33 +1803,22 @@ enum Fmt {
 
     /// 千分位精确写法，如 234,567,890。分隔符固定为逗号，不随语言环境变化。
     static func grouped(_ n: Int) -> String {
-        let formatter = NumberFormatter()
-        formatter.numberStyle = .decimal
-        formatter.groupingSeparator = ","
-        formatter.usesGroupingSeparator = true
-        return formatter.string(from: NSNumber(value: n)) ?? String(n)
+        PanelLabelFormatters.shared.current().count.string(from: NSNumber(value: n)) ?? String(n)
     }
 
     static func reset(_ epoch: Int?) -> String {
         guard let e = epoch else { return "?" }
-        let d = Date(timeIntervalSince1970: TimeInterval(e))
-        let f = DateFormatter()
-        f.dateFormat = "MM-dd HH:mm"
-        return f.string(from: d)
+        return localTime(e)
     }
 
     static func day(_ epoch: Int?) -> String {
         guard let e = epoch else { return "?" }
-        let f = DateFormatter()
-        f.dateFormat = "MM-dd"
-        return f.string(from: Date(timeIntervalSince1970: TimeInterval(e)))
+        return PanelLabelFormatters.shared.current().day.string(from: Date(timeIntervalSince1970: TimeInterval(e)))
     }
 
     /// 按系统时区显示时刻（Codex 重置卡到期时间等），和额度行的重置时间一致。
     static func localTime(_ epoch: Int) -> String {
-        let f = DateFormatter()
-        f.dateFormat = "MM-dd HH:mm"
-        return f.string(from: Date(timeIntervalSince1970: TimeInterval(epoch)))
+        PanelLabelFormatters.shared.current().timestamp.string(from: Date(timeIntervalSince1970: TimeInterval(epoch)))
     }
 
     /// 重置卡到期列表上的时区说明，如「本地 · GMT+8」。
@@ -1612,11 +1879,8 @@ enum Fmt {
         return Array(sundayFirst[1...]) + [sundayFirst[0]]
     }
 
-    static func relativeDate(_ iso: String) -> String {
-        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"
-        guard let d = f.date(from: iso) else { return iso }
-        let days = Calendar.current.dateComponents([.day], from: Calendar.current.startOfDay(for: d),
-                                                    to: Calendar.current.startOfDay(for: Date())).day ?? 0
+    static func relativeDate(_ iso: String, days: Int?) -> String {
+        guard let days else { return iso }
         if days == 0 { return L("今天") }
         if days == 1 { return L("昨天") }
         if days <= 7 { return L("%@天前", days) }
