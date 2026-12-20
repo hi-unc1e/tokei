@@ -872,7 +872,7 @@ final class DataLoader {
             try proc.run()
         } catch {
             logScriptFailure("spawn \(scriptPath) \(args.joined(separator: " ")) failed: \(error.localizedDescription)")
-            return ScriptResult(stdout: "", stderr: error.localizedDescription, exitCode: -1,
+            return ScriptResult(stdoutData: Data(), stderr: error.localizedDescription, exitCode: -1,
                                 elapsed: Date().timeIntervalSince(started), timedOut: false)
         }
 
