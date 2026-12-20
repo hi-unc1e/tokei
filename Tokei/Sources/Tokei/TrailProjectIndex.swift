@@ -1,5 +1,29 @@
 import Foundation
 
+/// henry-hq 项目状态协议：项目根 STATUS.md + .hq/verify.json（由 usage.30s.py --projects 读取）。
+struct TrailStatus: Codable {
+    var state: String
+    var theme: String
+    var value: String
+    var updated: String
+    var summary: String
+    var needs_you: [String]
+    var blocked: [String]
+    var next: [String]
+    var answered: Int
+    var verify_total: Int
+    var verify_passed: Int
+    var verify_failed: [String]
+    var verify_at: String
+    var gate_gave_up_24h: Int
+
+    /// 需要 Henry 看一眼：有待判断/阻塞，或机器验收失败，或闸门放弃过。
+    var needsAttention: Bool {
+        !needs_you.isEmpty || !blocked.isEmpty || !verify_failed.isEmpty || gate_gave_up_24h > 0
+    }
+}
+
+
 struct TrailProject: Codable, Identifiable {
     var path: String
     var name: String
@@ -11,6 +35,7 @@ struct TrailProject: Codable, Identifiable {
     var top_model: String
     var tools: [String]
     var ports: [Int]?
+    var status: TrailStatus? = nil
     var id: String { path }
 }
 

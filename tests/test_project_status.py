@@ -53,10 +53,10 @@ def codex_entry(day, cost, tokens):
 def run_projects(cache):
     out = io.StringIO()
     with mock.patch.object(USAGE, "compute"), \
-            mock.patch.object(USAGE, "_load_scan_cache", return_value=cache), \
+            mock.patch.object(USAGE, "_read_scan_view", return_value=cache), \
             mock.patch.object(USAGE, "_detect_local_servers", return_value={}), \
             contextlib.redirect_stdout(out):
-        USAGE.projects()
+        USAGE.projects(prefer_cache=True)
     return json.loads(out.getvalue())
 
 

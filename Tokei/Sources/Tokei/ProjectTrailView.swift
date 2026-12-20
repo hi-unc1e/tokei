@@ -2,43 +2,53 @@ import SwiftUI
 import AppKit
 import TokeiUpdateSecurity
 
-/// henry-hq 项目状态协议：项目根 STATUS.md + .hq/verify.json（由 usage.30s.py --projects 读取）。
-struct TrailStatus: Codable {
-    var state: String
-    var theme: String
-    var value: String
-    var updated: String
-    var summary: String
-    var needs_you: [String]
-    var blocked: [String]
-    var next: [String]
-    var answered: Int
-    var verify_total: Int
-    var verify_passed: Int
-    var verify_failed: [String]
-    var verify_at: String
-    var gate_gave_up_24h: Int
+final class ProjectTrailStore: ObservableObject {
+    @Published private(set) var index: TrailProjectIndex?
+    @Published private(set) var ports: [String: [Int]] = [:]
+    @Published private(set) var loading = false
+    @Published private(set) var failed = false
+    private var loadingCached = false
+    private var refreshPending = false
 
-    /// 需要 Henry 看一眼：有待判断/阻塞，或机器验收失败，或闸门放弃过。
-    var needsAttention: Bool {
-        !needs_you.isEmpty || !blocked.isEmpty || !verify_failed.isEmpty || gate_gave_up_24h > 0
+    func load(preferCache: Bool = false) {
+        if loading {
+            if !preferCache && loadingCached { refreshPending = true }
+            return
+        }
+        loading = true
+        failed = false
+        loadingCached = preferCache
+        DispatchQueue.global(qos: .utility).async {
+            var args = ["--projects", "--stream-ports"]
+            if preferCache { args.append("--prefer-cache") }
+            var receivedRows = false
+            let result = DataLoader.runScriptRaw(args: args, timeout: 90) { pipe in
+                ProjectTrailOutput.readPorts(from: pipe) { data in
+                    guard let rows = try? JSONDecoder().decode([TrailProject].self, from: data) else { return }
+                    let index = TrailProjectIndex(rows)
+                    receivedRows = true
+                    DispatchQueue.main.async {
+                        if !self.ports.isEmpty { self.ports = [:] }
+                        self.index = index
+                    }
+                }
+            }
+            let ports = result.stdoutData.isEmpty ? [:] : try? JSONDecoder().decode([String: [Int]].self, from: result.stdoutData)
+            let success = receivedRows && result.exitCode == 0 && !result.timedOut && ports != nil
+            DispatchQueue.main.async {
+                if success, let ports, !ports.isEmpty { self.ports = ports }
+                self.loading = false
+                if self.refreshPending {
+                    self.refreshPending = false
+                    self.load()
+                } else if !success {
+                    self.failed = true
+                }
+            }
+        }
     }
 }
 
-struct TrailProject: Codable, Identifiable {
-    var path: String
-    var name: String
-    var last_active: String
-    var sessions: Int
-    var tokens: Int
-    var cost_cny: Double? = nil
-    var cost: Double
-    var top_model: String
-    var tools: [String]
-    var ports: [Int]?
-    var status: TrailStatus? = nil
-    var id: String { path }
-}
 
 struct ProjectTrailView: View {
     @ObservedObject var store: ProjectTrailStore

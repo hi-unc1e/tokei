@@ -24299,8 +24299,6 @@ def projects(prefer_cache=False, stream_ports=False):
             "top_model": top_model,
             "tools": sorted(info["tools"]),
         }
-        if path in port_map:
-            entry["ports"] = sorted(port_map[path])
         status = hq_status(path)
         if status:
             entry["status"] = status
