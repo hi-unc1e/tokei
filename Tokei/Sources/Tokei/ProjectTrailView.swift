@@ -356,6 +356,7 @@ struct ProjectTrailView: View {
 
     // MARK: - henry-hq 状态
 
+    @ViewBuilder
     var attentionSummary: some View {
         let tracked = (store.index?.rows ?? []).compactMap(\.status)
         let needs = tracked.reduce(0) { $0 + $1.needs_you.count }
