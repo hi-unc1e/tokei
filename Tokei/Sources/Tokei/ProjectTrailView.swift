@@ -49,12 +49,10 @@ final class ProjectTrailStore: ObservableObject {
     }
 }
 
-
 struct ProjectTrailView: View {
     @ObservedObject var store: ProjectTrailStore
     var measuring = false
     @State private var query = ""
-    @State private var lastFailedAt: Date?
     @AppStorage("pinnedProjects") private var pinnedRaw = ""
 
     private var pinned: Set<String> {
@@ -67,34 +65,7 @@ struct ProjectTrailView: View {
         pinnedRaw = s.sorted().joined(separator: "\n")
     }
 
-    private var filtered: [TrailProject] {
-        let q = query.lowercased()
-        let list = q.isEmpty ? projects : projects.filter {
-            $0.name.lowercased().contains(q) || $0.path.lowercased().contains(q)
-        }
-        return list.sorted { a, b in
-            let ap = pinned.contains(a.path), bp = pinned.contains(b.path)
-            if ap != bp { return ap }
-            return a.last_active > b.last_active
-        }
-    }
-
-    private enum Group: String, CaseIterable { case attention, pinned, today, week, earlier, dormant }
-
-    private func group(for p: TrailProject) -> Group {
-        if p.status?.needsAttention == true { return .attention }
-        if pinned.contains(p.path) { return .pinned }
-        let cal = Calendar.current
-        let today = cal.startOfDay(for: Date())
-        guard let d = Self.parseDate(p.last_active) else { return .dormant }
-        let days = cal.dateComponents([.day], from: cal.startOfDay(for: d), to: today).day ?? 999
-        if days == 0 { return .today }
-        if days <= 7 { return .week }
-        if days > 14 { return .dormant }
-        return .earlier
-    }
-
-    private func groupLabel(_ g: Group) -> String {
+    private func groupLabel(_ g: TrailProjectIndex.Group) -> String {
         switch g {
         case .attention: return L("待我判断")
         case .pinned: return L("置顶")
@@ -126,7 +97,12 @@ struct ProjectTrailView: View {
                 .tip(L("刷新"))
             }
             attentionSummary
-            if loading || cached == nil {
+            if store.failed {
+                Text(L("加载失败"))
+                    .font(.system(size: Theme.fontSize(11)))
+                    .foregroundStyle(Theme.tTertiary)
+            }
+            if store.index == nil && !store.failed {
                 HStack { Spacer(); ProgressView().controlSize(.small); Spacer() }
                     .frame(height: 120)
             } else if let index = store.index {
@@ -146,9 +122,7 @@ struct ProjectTrailView: View {
                 if !display.groups.isEmpty { footer(count: index.count, earliest: display.earliest) }
             }
         }
-        .onAppear {
-            if cached == nil || cached?.isEmpty == true { loadData() }
-        }
+        .onAppear { if !measuring && store.index == nil { store.load(preferCache: true) } }
     }
 
     var searchBar: some View {
@@ -178,9 +152,6 @@ struct ProjectTrailView: View {
             if dormant {
                 Text("💤").font(.system(size: Theme.fontSize(10)))
             }
-            if title == L("待我判断") {
-                Text("🧑‍⚖️").font(.system(size: Theme.fontSize(10)))
-            }
             Text(title)
                 .font(.system(size: Theme.fontSize(11), weight: .semibold))
                 .foregroundStyle(dormant ? Theme.tTertiary : Theme.tSecondary)
@@ -208,9 +179,6 @@ struct ProjectTrailView: View {
                     .foregroundStyle(Theme.tTertiary)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                if let s = p.status {
-                    statusBlock(s)
-                }
                 HStack(spacing: 6) {
                     Text(Fmt.relativeDate(p.last_active, days: daysAgo))
                         .font(.system(size: Theme.fontSize(9))).foregroundStyle(Theme.tTertiary)
@@ -254,6 +222,7 @@ struct ProjectTrailView: View {
                     .frame(height: 22)
                 }
             }
+                if let s = p.status { statusBlock(s) }
             Spacer(minLength: 4)
             Button { togglePin(p.path) } label: {
                 Image(systemName: isPinned ? "star.fill" : "star")
@@ -267,7 +236,7 @@ struct ProjectTrailView: View {
         .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
             .fill(Color.primary.opacity(0.04)))
         .contentShape(Rectangle())
-        .onTapGesture { openInITerm(p.path) }
+        .onTapGesture { openInTerminal(p.path) }
         .contextMenu {
             if p.status != nil {
                 Button(L("打开 STATUS.md")) { openFile(p.path, "STATUS.md") }
@@ -289,86 +258,8 @@ struct ProjectTrailView: View {
         }
     }
 
-    // MARK: - henry-hq 状态
-
-    @ViewBuilder
-    var attentionSummary: some View {
-        let tracked = projects.compactMap(\.status)
-        let needs = tracked.reduce(0) { $0 + $1.needs_you.count }
-        let blocked = tracked.reduce(0) { $0 + $1.blocked.count }
-        let failing = tracked.filter { !$0.verify_failed.isEmpty }.count
-        if !tracked.isEmpty {
-            HStack(spacing: 6) {
-                statusChip(L("❓ %@ 待判断", needs), needs > 0 ? Theme.qoder : Theme.tTertiary)
-                statusChip(L("⛔ %@ 阻塞", blocked), blocked > 0 ? Theme.zed : Theme.tTertiary)
-                statusChip(failing > 0 ? L("✗ %@ 验收失败", failing) : L("✓ 验收无失败"),
-                           failing > 0 ? Theme.zed : Theme.hermes)
-                Spacer(minLength: 0)
-            }
-            .help(L("来自已接入 henry-hq 的 %@ 个项目（STATUS.md / .hq/verify.json）", tracked.count))
-        }
-    }
-
-    func statusBlock(_ s: TrailStatus) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 4) {
-                if !s.theme.isEmpty {
-                    statusChip(s.value.isEmpty ? s.theme : "\(s.theme) · \(s.value)", Theme.tSecondary)
-                }
-                if s.state != "active" {
-                    statusChip(s.state == "parked" ? L("搁置") : s.state, Theme.tTertiary)
-                }
-                if !s.needs_you.isEmpty { statusChip("❓\(s.needs_you.count)", Theme.qoder) }
-                if !s.blocked.isEmpty { statusChip("⛔\(s.blocked.count)", Theme.zed) }
-                if s.verify_total > 0 {
-                    let ok = s.verify_failed.isEmpty
-                    statusChip("\(ok ? "✓" : "✗") \(s.verify_passed)/\(s.verify_total)", ok ? Theme.hermes : Theme.zed)
-                        .help(ok ? L("机器验收全部通过 · %@", s.verify_at) : L("未通过：%@", s.verify_failed.joined(separator: ", ")))
-                }
-                if s.answered > 0 { statusChip(L("已答复 %@", s.answered), Theme.tTertiary) }
-                if s.gate_gave_up_24h > 0 {
-                    statusChip(L("闸门放弃 %@", s.gate_gave_up_24h), Theme.zed)
-                        .help(L("近 24 小时 agent 两次没能通过验收闸门，被迫放行"))
-                }
-            }
-            if !s.summary.isEmpty {
-                Text(s.summary)
-                    .font(.system(size: Theme.fontSize(10)))
-                    .foregroundStyle(Theme.tSecondary)
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            ForEach(Array((s.blocked.map { "⛔ " + $0 } + s.needs_you.map { "❓ " + $0 }).prefix(3).enumerated()), id: \.offset) { _, line in
-                Text(line)
-                    .font(.system(size: Theme.fontSize(9.5)))
-                    .foregroundStyle(Theme.tTertiary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
-        }
-        .padding(.top, 2)
-    }
-
-    func statusChip(_ text: String, _ color: Color) -> some View {
-        Text(text)
-            .font(.system(size: Theme.fontSize(9), weight: .semibold))
-            .foregroundStyle(color)
-            .lineLimit(1)
-            .fixedSize()
-            .padding(.horizontal, 6).padding(.vertical, 2)
-            .background(Capsule().fill(color.opacity(0.14)))
-    }
-
-    func openFile(_ dir: String, _ name: String) {
-        NSWorkspace.shared.open(URL(fileURLWithPath: dir).appendingPathComponent(name))
-    }
-
-    var footer: some View {
-        let earliest = projects.compactMap({ Self.parseDate($0.last_active) }).min()
-        let fmt = DateFormatter()
-        fmt.dateFormat = "yyyy-MM-dd"
-        let earliestStr = earliest.map { fmt.string(from: $0) } ?? "?"
-        return Text(L("共 %@ 个项目 · 最远 %@", projects.count, earliestStr))
+    func footer(count: Int, earliest: String) -> some View {
+        Text(L("共 %@ 个项目 · 最远 %@", count, earliest))
             .font(.system(size: Theme.fontSize(9))).foregroundStyle(Theme.tTertiary)
             .frame(maxWidth: .infinity)
             .padding(.top, 4)
@@ -463,33 +354,68 @@ struct ProjectTrailView: View {
         try? proc.run()
     }
 
-    static func parseDate(_ s: String) -> Date? {
-        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"
-        return f.date(from: s)
+    // MARK: - henry-hq 状态
+
+    var attentionSummary: some View {
+        let tracked = (store.index?.rows ?? []).compactMap(\.status)
+        let needs = tracked.reduce(0) { $0 + $1.needs_you.count }
+        let blocked = tracked.reduce(0) { $0 + $1.blocked.count }
+        let failing = tracked.filter { !$0.verify_failed.isEmpty }.count
+        if !tracked.isEmpty {
+            HStack(spacing: 6) {
+                statusChip(L("❓ %@ 待判断", needs), needs > 0 ? Theme.qoder : Theme.tTertiary)
+                statusChip(L("⛔ %@ 阻塞", blocked), blocked > 0 ? Theme.zed : Theme.tTertiary)
+                statusChip(failing > 0 ? L("✗ %@ 验收失败", failing) : L("✓ 验收无失败"),
+                           failing > 0 ? Theme.zed : Theme.hermes)
+                Spacer(minLength: 0)
+            }
+            .help(L("来自已接入 henry-hq 的 %@ 个项目（STATUS.md / .hq/verify.json）", tracked.count))
+        }
     }
 
-    func loadData() {
-        guard !loading else { return }
-        loading = true
-        DispatchQueue.global(qos: .utility).async {
-            let data = DashboardView.runScript(["--projects"])
-            // 解析失败(超时/空输出)时保留旧值并稍后自动重试。之前失败会把
-            // 空数组写进 cached,而 onAppear 只在 cached == nil 时重载,一次
-            // 失败就让面板永远空着——2026-10 面板「无匹配项目」卡死就是这么来的。
-            let list = try? JSONDecoder().decode([TrailProject].self, from: data)
-            DispatchQueue.main.async {
-                if let list {
-                    cached = list
-                    lastFailedAt = nil
-                } else {
-                    lastFailedAt = Date()
-                    DataLoader.logScriptFailure("--projects returned no decodable payload")
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 90) {
-                        if !loading, cached == nil || cached?.isEmpty == true { loadData() }
-                    }
+    func statusBlock(_ s: TrailStatus) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 4) {
+                if !s.theme.isEmpty {
+                    statusChip(s.value.isEmpty ? s.theme : "\(s.theme) · \(s.value)", Theme.tSecondary)
                 }
-                loading = false
+                if s.state != "active" {
+                    statusChip(s.state == "parked" ? L("搁置") : s.state, Theme.tTertiary)
+                }
+                if !s.needs_you.isEmpty { statusChip("❓\(s.needs_you.count)", Theme.qoder) }
+                if !s.blocked.isEmpty { statusChip("⛔\(s.blocked.count)", Theme.zed) }
+                if s.verify_total > 0 {
+                    let ok = s.verify_failed.isEmpty
+                    statusChip("\(ok ? "✓" : "✗") \(s.verify_passed)/\(s.verify_total)", ok ? Theme.hermes : Theme.zed)
+                        .help(ok ? L("机器验收全部通过 · %@", s.verify_at)
+                                 : L("未通过：%@", s.verify_failed.joined(separator: ", ")))
+                }
+                if s.answered > 0 { statusChip(L("已答复 %@", s.answered), Theme.tTertiary) }
+                if s.gate_gave_up_24h > 0 {
+                    statusChip(L("闸门放弃 %@", s.gate_gave_up_24h), Theme.zed)
+                        .help(L("近 24 小时 agent 两次没能通过验收闸门，被迫放行"))
+                }
+            }
+            if !s.summary.isEmpty {
+                Text(s.summary)
+                    .font(.system(size: Theme.fontSize(9)))
+                    .foregroundStyle(Theme.tTertiary)
+                    .lineLimit(2)
             }
         }
+    }
+
+    func statusChip(_ text: String, _ color: Color) -> some View {
+        Text(text)
+            .font(.system(size: Theme.fontSize(9), weight: .semibold))
+            .foregroundStyle(color)
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, 6).padding(.vertical, 2)
+            .background(Capsule().fill(color.opacity(0.12)))
+    }
+
+    func openFile(_ dir: String, _ name: String) {
+        NSWorkspace.shared.open(URL(fileURLWithPath: dir).appendingPathComponent(name))
     }
 }

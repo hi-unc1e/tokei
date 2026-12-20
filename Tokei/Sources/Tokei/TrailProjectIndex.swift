@@ -41,7 +41,7 @@ struct TrailProject: Codable, Identifiable {
 
 /// One index per collector result. Only the view queries its date and search caches.
 final class TrailProjectIndex {
-    enum Group: CaseIterable { case pinned, today, week, earlier, dormant }
+    enum Group: CaseIterable { case attention, pinned, today, week, earlier, dormant }
 
     struct Display {
         let groups: [Group: [TrailProject]]
@@ -58,6 +58,7 @@ final class TrailProjectIndex {
     private let entries: [Entry]
     private let dateStrings: Set<String>
     var count: Int { entries.count }
+    var rows: [TrailProject] { entries.map(\.project) }
     private var dates: (day: Date, calendar: Calendar, locale: Locale, ages: [String: Int], earliest: String)?
     private var lastSearch: (query: String, pins: Set<String>, display: Display)?
 
@@ -94,7 +95,9 @@ final class TrailProjectIndex {
         for entry in entries where q.isEmpty || entry.name.contains(q) || entry.path.contains(q) {
             let p = entry.project
             let group: Group
-            if pins.contains(p.path) {
+            if p.status?.needsAttention == true {
+                group = .attention   // HQ：待判断/阻塞/验收失败的项目置顶
+            } else if pins.contains(p.path) {
                 group = .pinned
             } else {
                 switch ages[p.last_active] ?? Int.max {
