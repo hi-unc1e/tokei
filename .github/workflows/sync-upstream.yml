@@ -112,6 +112,22 @@ jobs:
               fi
             done <<< "$CHANGED"
           fi
+          # 上游按版本发布的重定向 Worker（scripts/macos-*-redirect/）是作者
+          # CDN 的配套设施，含黑名单域名且本 fork 不使用，自动剔除；
+          # 如需采纳请在本地交互合并后手动推送。
+          REDIRECTS="$(git diff --name-only HEAD -- 'scripts/macos-*-redirect/' || true)"
+          if [ -n "$REDIRECTS" ]; then
+            echo "剔除上游重定向 Worker:"
+            echo "$REDIRECTS"
+            while IFS= read -r f; do
+              [ -n "$f" ] || continue
+              if git cat-file -e "HEAD:$f" 2>/dev/null; then
+                git checkout -q HEAD -- "$f"
+              elif [ -e "$f" ]; then
+                git rm -qf -- "$f" 2>/dev/null || rm -f "$f"
+              fi
+            done <<< "$REDIRECTS"
+          fi
           if git diff --cached --quiet HEAD; then
             echo "剔除后无其他变更，无需提交。"
             exit 0
