@@ -115,7 +115,8 @@ jobs:
           # 上游按版本发布的重定向 Worker（scripts/macos-*-redirect/）是作者
           # CDN 的配套设施，含黑名单域名且本 fork 不使用，自动剔除；
           # 如需采纳请在本地交互合并后手动推送。
-          REDIRECTS="$(git diff --name-only HEAD -- 'scripts/macos-*-redirect/' || true)"
+          # 注意：git pathspec 的 * + 尾部斜杠组合不可靠（实测匹配不到新增文件），先全列再过滤
+          REDIRECTS="$(git diff --name-only HEAD -- scripts/ 2>/dev/null | grep 'redirect' || true)"
           if [ -n "$REDIRECTS" ]; then
             echo "剔除上游重定向 Worker:"
             echo "$REDIRECTS"
