@@ -2543,10 +2543,14 @@ struct PanelView: View {
                 let creditMetrics: [Metric] = showsCredits && r.credits > 0
                     ? [.init("circle.hexagongrid.fill", "Credits", Fmt.credits(r.credits))]
                     : []
-                metricGrid(showsCost ? [.init("dollarsign.circle", L("≈成本"), estimatedCostLabel(r))] : [],
+                let recordedOnly = toolID == "deveco"
+                let costMetrics: [Metric] = !showsCost ? [] : [recordedOnly
+                    ? .init("dollarsign.circle", L("已记录费用"), r.hasRecordedCost ? nativeMoney(r.cost, r.cost_cny) : "—")
+                    : .init("dollarsign.circle", L("≈成本"), estimatedCostLabel(r))]
+                metricGrid(costMetrics,
                     hit: r.hit, extra: creditMetrics + tokenUsageMetrics(r, inclusiveIO: inclusiveIO)
                         + perfMetrics(r.perf), tint: tint)
-                if showsCost { unpricedModelsNote(r.models) }
+                if showsCost && !recordedOnly { unpricedModelsNote(r.models) }
                 if !r.models.isEmpty {
                     tokenModelDisclosure(r.models, open: modelsOpen, tint: tint,
                                          reasonIncludedInOutput: reasonIncludedInOutput,
@@ -3762,9 +3766,10 @@ struct PanelView: View {
                     L("登录时启动"),
                     isOn: Binding(
                         get: { loginItem.enabled },
-                        set: { loginItem.setEnabled($0) }
+                        set: { value in Task { await loginItem.setEnabled(value) } }
                     )
                 )
+                .disabled(loginItem.isChanging)
 
                 if loginItem.requiresApproval {
                     HStack(spacing: 7) {
