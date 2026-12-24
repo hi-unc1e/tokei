@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# TOKEI_COLLECTOR_REVISION=44
+# TOKEI_COLLECTOR_REVISION=45
 # <bitbar.title>AI Usage Bar</bitbar.title>
 # <bitbar.version>v0.1</bitbar.version>
 # <bitbar.author>local</bitbar.author>
@@ -1801,8 +1801,75 @@ def _ledger_mark_dirty(days=None):
 def _load_ledger():
     if _LEDGER_CACHE["data"] is not None:
         return _LEDGER_CACHE["data"]
+    _LEDGER_CACHE.pop("ag_replaced", None)
     _LEDGER_CACHE["data"] = _load_ledger_from_disk()
     return _LEDGER_CACHE["data"]
+
+
+def _valid_usage_calendar(value):
+    """An unreadable optional calendar must not invalidate the ledger."""
+    def valid(end, name, offset):
+        return (type(end) in (int, float) and 0 < end < 253402300800
+                and isinstance(name, str) and 0 < len(name) <= 255
+                and type(offset) is int and -86400 < offset < 86400)
+
+    if not isinstance(value, dict) or not isinstance(value.get("past"), list):
+        return False
+    last = 0
+    for row in value["past"]:
+        if not isinstance(row, list) or len(row) != 3 or not valid(*row) or row[0] < last:
+            return False
+        last = row[0]
+    return (valid(value.get("through"), value.get("zone"), value.get("offset"))
+            and value["through"] >= last)
+
+
+def _observe_usage_zone():
+    """Keep previously scanned events on their original ledger day, including cold reparses.
+
+    The application cannot know the exact instant of travel. Use the last collection
+    persisted in this ledger as the boundary. A new zone starts *after* that scan.
+    One interval per change, never a list of requests or copies of session data.
+    """
+    ledger = _load_ledger()
+    name = _local_timezone_name()
+    now = _time.time()
+    offset = int(datetime.fromtimestamp(now).astimezone().utcoffset().total_seconds())
+    if name == "UTC" and offset:
+        # The Windows lookup has no Etc/GMT name for fractional offsets.
+        name = timezone(timedelta(seconds=offset)).tzname(None)
+    calendar = ledger.get("_usage_calendar")
+    if not calendar or calendar["zone"] != name:
+        past = list(calendar["past"]) if calendar else []
+        if calendar:
+            past.append([calendar["through"], calendar["zone"], calendar["offset"]])
+            now = max(now, calendar["through"])
+        calendar = ledger["_usage_calendar"] = {
+            "zone": name, "offset": offset, "past": past, "through": now,
+        }
+        _ledger_mark_dirty()
+    # Advance with normal ledger writes, without making an idle scan dirty.
+    calendar["through"] = max(now, calendar["through"])
+
+
+@lru_cache(maxsize=32)
+def _usage_zone(name, offset):
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo(name)
+    except (ImportError, ValueError, KeyError, OSError):
+        # Python 3.8 and platforms without an IANA database.
+        return timezone(timedelta(seconds=offset))
+
+
+def _usage_local_time(epoch):
+    """Return the wall clock for accounting only. Quota/reset times stay absolute."""
+    ledger = _LEDGER_CACHE["data"] or {}
+    past = ledger.get("_usage_calendar", {}).get("past")
+    if past and epoch <= past[-1][0]:
+        _, name, offset = past[bisect_left(past, [epoch])]
+        return datetime.fromtimestamp(epoch, _usage_zone(name, offset)).replace(tzinfo=None)
+    return datetime.fromtimestamp(epoch)
 
 
 def _load_ledger_from_disk():
@@ -1810,6 +1877,8 @@ def _load_ledger_from_disk():
         with open(_LEDGER_FILE, "r", encoding="utf-8") as f:
             ledger = json.load(f)
         if isinstance(ledger, dict) and ledger.get("v") == _LEDGER_VERSION:
+            if not _valid_usage_calendar(ledger.get("_usage_calendar")):
+                ledger.pop("_usage_calendar", None)
             return ledger
     except (OSError, json.JSONDecodeError, ValueError):
         pass
@@ -1824,6 +1893,7 @@ def _load_ledger_from_disk():
                 backup = json.load(f).get("_ledger")
             if (isinstance(backup, dict) and backup.get("v") == _LEDGER_VERSION
                     and backup.get("tools")):
+                backup.pop("_usage_calendar", None)
                 _save_ledger(backup)
                 return backup
     except Exception:
@@ -1854,6 +1924,18 @@ def ledger_flush():
     try:
         fresh = _load_ledger_from_disk()
         memo = _LEDGER_CACHE["data"]
+        calendar = memo.get("_usage_calendar")
+        if calendar and calendar["through"] >= fresh.get("_usage_calendar", {}).get("through", 0):
+            fresh["_usage_calendar"] = calendar
+        # Apply only the proven replacements. Another collector may have written
+        # CLI sessions or new days since the migration read the ledger.
+        for dk, removed in _LEDGER_CACHE.get("ag_replaced", {}).items():
+            disk = fresh.get("tools", {}).get("gemini", {}).get(dk, {})
+            sources = disk.get("_sources", {})
+            for source, snapshot in removed.items():
+                if sources.get(source) == snapshot:
+                    sources.pop(source, None)
+            fresh["gemini_antigravity_dedup_schema"] = _ANTIGRAVITY_DEDUP_LEDGER_SCHEMA
         for schema_key, schema_tool in _ledger_schema_keys():
             memo_schema = int(memo.get(schema_key, 0) or 0)
             if memo_schema > int(fresh.get(schema_key, 0) or 0):
@@ -1887,6 +1969,7 @@ def ledger_flush():
                     # 不然对账每轮都认为这天变了
                     stored[dk] = day
         _save_ledger(fresh)
+        _LEDGER_CACHE.pop("ag_replaced", None)
         _LEDGER_CACHE["data"] = fresh
         _LEDGER_CACHE["dirty"] = False
         _LEDGER_CACHE["urgent"] = False
@@ -2941,16 +3024,20 @@ def _dedupe_claude_events(file_events):
 
 
 _CLAUDE_SIDE_FIELDS = ("in", "out", "cr", "cw", "cw5", "cw1", "ws")
-_CLAUDE_ACCOUNTING_VERSION = 2
+_CLAUDE_ACCOUNTING_VERSION = 3
 
 
-def _claude_normalize_cost_usage(usage):
-    """把 cost-state 的 modelUsage 按基础模型名合并（如 claude-opus-5-5[1m] → claude-opus-5-5）。"""
+def _claude_normalize_cost_usage(usage, spelling=None):
+    """把 cost-state 的 modelUsage 按基础模型名合并（如 claude-opus-5-5[1m] → claude-opus-5-5）。
+
+    spelling：{归并键: 消息里的写法}，给了就把同一模型的其他写法归到消息用的名字下。"""
     merged = {}
     for raw_model, u in (usage or {}).items():
         if not isinstance(u, dict):
             continue
         model = _claude_base_model(raw_model) or raw_model
+        if spelling:
+            model = spelling.get(_model_merge_key(model), model)
         cur = merged.get(model)
         if cur is None:
             merged[model] = dict(u)
@@ -3130,12 +3217,19 @@ def _claude_side_events(path, entry, sub_events=(), initial_base=None,
             timed_subs.append((dt.timestamp(), e))
     name = os.path.basename(path)
     result = []
-    prev = _claude_normalize_cost_usage(initial_base) if initial_base else {}
+    # cost-state 的键名和消息里的模型名写法可能不同（带不带 provider 前缀、大小写、「.」与「-」），
+    # 按原名扣减会一条也对不上，整段用量再记一遍。对得上归并键的，一律改用消息里的写法。
+    spelling = {}
+    for e in own + [e for _, e in timed_subs]:
+        model = _claude_base_model(e.get("model") or "unknown") or "unknown"
+        spelling.setdefault(_model_merge_key(model), model)
+
+    prev = _claude_normalize_cost_usage(initial_base, spelling)
     prev_line, prev_at = 0, initial_at
     skip_keys = set(inherited_keys) if inherited_keys else set()
     for state in states:
         line, at = state.get("line", 0), state.get("at")
-        usage = _claude_normalize_cost_usage(state.get("usage"))
+        usage = _claude_normalize_cost_usage(state.get("usage"), spelling)
         if not usage and prev_line == 0 and prev:
             continue
         restart = any(
@@ -3153,6 +3247,7 @@ def _claude_side_events(path, entry, sub_events=(), initial_base=None,
         logged = {}
         for _, e in _dedupe_claude_events((path, e) for e in segment):
             model_key = _claude_base_model(e.get("model") or "unknown") or "unknown"
+            model_key = spelling.get(_model_merge_key(model_key), model_key)
             total = logged.setdefault(model_key, dict.fromkeys(_CLAUDE_SIDE_FIELDS, 0))
             for key in _CLAUDE_SIDE_FIELDS:
                 total[key] += int(e.get(key) or 0)
@@ -3526,7 +3621,7 @@ def _accumulate_claude_run(events, aggregate):
             continue
         # Resolve naive timestamps using the original local-time interpretation (including DST gaps).
         epoch = (dt if dt.tzinfo is not None else dt.astimezone()).timestamp()
-        local = datetime.fromtimestamp(epoch)
+        local = _usage_local_time(epoch)
         hour = local.hour
         day_key = local.date().isoformat()
         if not aggregate["proj"] and event.get("cwd"):
@@ -3674,6 +3769,7 @@ def _claude_scan_rows(cache, summary, files, zone, parsed_entries):
 
 
 def scan_claude(bounds, cache):
+    _observe_usage_zone()
     fc = cache.setdefault("claude", {})
     changed = False
     cache.pop("_claude_reuse_buckets", None)
@@ -4657,6 +4753,76 @@ def _codex_read_rows(handle, start, limit):
         yield event
 
 
+def _codex_week_slot(limits):
+    if not isinstance(limits, dict):
+        return None, None
+    for name in ("primary", "secondary"):
+        slot = (limits or {}).get(name)
+        if not isinstance(slot, dict):
+            continue
+        minutes = slot.get("window_minutes")
+        if minutes == 10080 or (minutes is None and name == "secondary"):
+            used, reset = slot.get("used_percent"), slot.get("resets_at")
+            if (type(used) in (int, float) and 0 <= used <= 100
+                    and type(reset) in (int, float) and math.isfinite(reset) and reset > 0):
+                return name, slot
+    return None, None
+
+
+def _codex_peak_history(entry):
+    """Read both the old single peak and the new chronological high-water marks."""
+    raw = entry.get("week_peak_history", entry.get("week_peaks"))
+    if not isinstance(raw, dict):
+        return {}
+    result = {}
+    for key, rows in raw.items():
+        if not isinstance(key, str) or not re.fullmatch(r"[1-9][0-9]{0,11}", key):
+            continue
+        if not isinstance(rows, list) or not rows:
+            continue
+        if type(rows[0]) in (int, float):
+            rows = [rows]
+        reset = int(key)
+        for row in rows:
+            if not isinstance(row, list) or len(row) != 2:
+                continue
+            ts, used = row
+            if (type(ts) is int and reset - 604800 <= ts < reset
+                    and type(used) in (int, float) and 0 < used <= 100):
+                result.setdefault(key, []).append([ts, used])
+    return result
+
+
+def _codex_record_week_peak(peaks, limits, timestamp):
+    _, slot = _codex_week_slot(limits)
+    if not slot or not slot["used_percent"]:
+        return
+    reset = int(slot["resets_at"])
+    if not reset - 604800 <= timestamp < reset:
+        return
+    # A later replay can exceed the real peak after an early refill. Keep
+    # every record high until we know the actual end of this cycle.
+    rows = peaks.setdefault(str(reset), [])
+    used = slot["used_percent"]
+    if rows and timestamp >= rows[-1][0] and used <= rows[-1][1]:
+        return
+    if not rows or timestamp > rows[-1][0]:
+        rows.append([timestamp, used])
+        return
+    # Out-of-order events: rebuild the increasing envelope in timestamp order.
+    ordered = sorted(rows + [[timestamp, used]], key=lambda pair: (pair[0], -pair[1]))
+    rows.clear()
+    for row in ordered:
+        if not rows or row[1] > rows[-1][1]:
+            rows.append(row)
+
+
+def _codex_log_peaks(cache):
+    return [(ts, used, int(key)) for entry in (cache.get("codex") or {}).values()
+            if isinstance(entry, dict) and entry.get("canonical")
+            for key, rows in _codex_peak_history(entry).items() for ts, used in rows]
+
+
 def _codex_quota_rows(path, entry, days):
     drop = max(0, int(entry.get("drop_count", 0) or 0))
     index = entry.get("quota_index")
@@ -5071,7 +5237,7 @@ def _codex_add_event(days, event):
         _perf_add(day.setdefault("perf", {}), model, lo, event[13],
                   event[14] if len(event) > 14 else None)
     try:
-        hour = datetime.fromisoformat(event[0]).astimezone().hour
+        hour = _usage_local_time(datetime.fromisoformat(event[0]).timestamp()).hour
         amount = li + lo
         day["hours"][hour] += amount
         model_hours = day.setdefault("model_hours", {}).setdefault(model, [0] * 24)
@@ -5216,7 +5382,7 @@ def _codex_migrate_mixed_ledger(main_sources, reserve_sources):
         _ledger_mark_dirty()
 
 
-def _codex_accounted_day_pools(cache, cutoff=None):
+def _codex_accounted_day_pools(cache, cutoff=None, *, _years=None):
     """Split each cached session day once and reconcile each pool with its own retained ledger."""
     main, reserve = {}, {}
     for entry in cache.get("codex", {}).values():
@@ -5224,6 +5390,7 @@ def _codex_accounted_day_pools(cache, cutoff=None):
             continue
         for dk, day in (entry.get("days") or {}).items():
             if cutoff and dk < cutoff:
+                _note_usage_year(_years, dk, day, "codex")
                 continue
             main_day, reserve_day = _codex_split_day(day)
             for live, selected in ((main, main_day), (reserve, reserve_day)):
@@ -6020,7 +6187,53 @@ def _codex_perf_backfill_targets(file_cache, paths, now=None):
     return targets
 
 
+def _codex_same_week_reading(left, right):
+    _, a = _codex_week_slot(left)
+    _, b = _codex_week_slot(right)
+    return (a is not None and b is not None and left.get("plan_type") == right.get("plan_type")
+            and a["used_percent"] == b["used_percent"] and abs(a["resets_at"] - b["resets_at"]) <= 2)
+
+
+def _codex_resolve_week(entry, entries, live, at):
+    """会话恢复可能给旧周额度贴上新时间。仅替换有独立证据的周窗口，保留最新 5h。"""
+    limits = entry["limits"]
+    name, week = _codex_week_slot(limits)
+    since = _iso_to_epoch(entry.get("week_since"))
+    if not week or not at or not since or since >= at or week["resets_at"] <= at:
+        return limits, at
+    used, reset = week["used_percent"], week["resets_at"]
+    if used == 0:  # 新到的满额读数绝不回退
+        return limits, at
+
+    def candidates():
+        if live:
+            yield live[0], live[2]
+        for other in entries:
+            if other is entry or not other.get("limits_ts") or not other.get("limits"):
+                continue
+            if other["limits_ts"] <= entry["week_since"]:
+                continue
+            yield other["limits"], _iso_to_epoch(other["limits_ts"])
+
+    best, observed = None, since
+    for other, timestamp in candidates():
+        if not timestamp or not observed < timestamp < at or at - timestamp > _CODEX_QUOTA_TTL:
+            continue
+        _, prior = _codex_week_slot(other)
+        if not prior or entry.get("plan") != other.get("plan_type") or prior["resets_at"] <= at:
+            continue
+        delta = prior["resets_at"] - reset
+        retired = delta > 600 and used > prior["used_percent"]
+        rebound = abs(delta) <= 2 and 0 < prior["used_percent"] - used <= 3
+        if retired or rebound:
+            best, observed = prior, timestamp
+    if best is None:
+        return limits, at
+    return {**limits, name: best}, int(observed)
+
+
 def scan_codex(bounds, cache, local_only=False):
+    _observe_usage_zone()
     ledger_touch("codex")
     fc = cache.setdefault("codex", {})
     if _codex_migrate_event_cache(fc):
@@ -6095,6 +6308,7 @@ def scan_codex(bounds, cache, local_only=False):
                 events = []
                 session_id, forked_from_id, history_base = _codex_session_meta(f)
                 file_limits = None; file_limits_ts = None; file_plan = None
+                week_since = None
                 file_g_limits = None; file_g_ts = None; file_g_plan = None
                 file_r_limits = None; file_r_ts = None
                 file_last_total = None
@@ -6114,6 +6328,7 @@ def scan_codex(bounds, cache, local_only=False):
                 # 老缓存没有这个键时保持「未知」，由 _codex_page_key 按需补读。
                 history_base = entry.get("history_base", _CODEX_UNKNOWN)
                 file_limits = entry.get("limits"); file_limits_ts = entry.get("limits_ts")
+                week_since = entry.get("week_since") or file_limits_ts
                 file_plan = entry.get("plan")
                 file_g_limits = entry.get("g_limits"); file_g_ts = entry.get("g_ts")
                 file_g_plan = entry.get("g_plan")
@@ -6130,6 +6345,7 @@ def scan_codex(bounds, cache, local_only=False):
                 perf_trigger, perf_first = (list(entry.get("perf_state") or []) + [None, None])[:2]
                 parse_start = append_from
 
+            week_peaks = _codex_peak_history(entry) if append_from is not None else {}
             try:
                 for record_kind, record in _iter_codex_usage_records(
                         f, start_offset=parse_start, end_offset=complete_offset):
@@ -6247,12 +6463,16 @@ def scan_codex(bounds, cache, local_only=False):
                                     dedupe_paths.add(f)
                     rl = (o.get("payload") or {}).get("rate_limits")
                     if ts and rl:
+                        if rl.get("limit_id") == "codex":
+                            _codex_record_week_peak(week_peaks, rl, int(ts.timestamp()))
                         ts_iso = ts.isoformat()
                         if file_g_ts is None or ts_iso > file_g_ts:
                             file_g_ts = ts_iso
                             file_g_limits = rl
                             file_g_plan = rl.get("plan_type")
                         if rl.get("limit_id") == "codex" and (file_limits_ts is None or ts_iso > file_limits_ts):
+                            if not week_since or not _codex_same_week_reading(rl, file_limits):
+                                week_since = ts_iso
                             file_limits_ts = ts_iso
                             file_limits = rl
                             file_plan = rl.get("plan_type")
@@ -6263,7 +6483,7 @@ def scan_codex(bounds, cache, local_only=False):
                     # Codex may emit the same cumulative snapshot twice; in that case
                     # last_token_usage is repeated too, so counting it again overstates usage.
                     if ts and last and not duplicate_total:
-                        dk = ts.astimezone().date().isoformat()
+                        dk = _usage_local_time(ts.timestamp()).date().isoformat()
                         li = last.get("input_tokens", 0) or 0
                         lc = last.get("cached_input_tokens", 0) or 0
                         lo = last.get("output_tokens", 0) or 0
@@ -6337,7 +6557,9 @@ def scan_codex(bounds, cache, local_only=False):
                 "sig": sig, "days": entry.get("days", {}) if isinstance(entry, dict) else {},
                 "deduped_days": deduped_days,
                 "session_id": session_id, "forked_from_id": forked_from_id,
+                "week_peak_history": week_peaks,
                 "limits": file_limits, "limits_ts": file_limits_ts, "plan": file_plan,
+                "week_since": week_since,
                 "g_limits": file_g_limits, "g_ts": file_g_ts, "g_plan": file_g_plan,
                 "reserve_limits": file_r_limits, "reserve_limits_ts": file_r_ts,
                 "last_total": file_last_total, "prev_total_key": prev_total_key,
@@ -6522,11 +6744,13 @@ def scan_codex(bounds, cache, local_only=False):
 
     # Find latest limits across all cached files
     latest_limits = None; latest_ts = None; plan_type = None
+    latest_entry = None
     reserve_limits = None; reserve_ts = None
     g_limits = None; g_ts = None
     for entry in fc.values():
         if entry.get("limits_ts"):
             if latest_ts is None or entry["limits_ts"] > latest_ts:
+                latest_entry = entry
                 latest_ts = entry["limits_ts"]
                 latest_limits = entry["limits"]
                 plan_type = entry["plan"]
@@ -6550,14 +6774,14 @@ def scan_codex(bounds, cache, local_only=False):
     # live_updated 只在 if live 分支内有定义,先在外面兜底。
     limits_updated = _iso_to_epoch(selected_limits_ts)
     live = None if local_only else fetch_codex_live_limits()
-    if live:
-        live_limits, live_plan, live_updated = live
-        if _codex_live_snapshot_is_current(live_updated, selected_limits_ts):
-            latest_limits = live_limits
-            # The selected reading may be from a different account. Never
-            # attach a previous log's plan to an unlabelled live window.
-            plan_type = live_plan or (live_limits or {}).get("plan_type")
-            limits_updated = int(live_updated)
+    if live and _codex_live_snapshot_is_current(live[2], selected_limits_ts):
+        latest_limits, live_plan, live_updated = live
+        # The selected reading may be from a different account. Never
+        # attach a previous log's plan to an unlabelled live window.
+        plan_type = live_plan or (latest_limits or {}).get("plan_type")
+        limits_updated = int(live_updated)
+    elif latest_entry and latest_limits is latest_entry.get("limits"):
+        latest_limits, limits_updated = _codex_resolve_week(latest_entry, fc.values(), live, limits_updated)
 
     # 窗口翻篇后本机又消耗了多少 —— 用来区分「确实回满了」和「读数已经失真」。
     # now_epoch=0 让映射函数只做槽位归类,不触发过期处理。
@@ -6620,7 +6844,7 @@ def _codex_used_since(days, since_epoch):
     if not isinstance(days, dict) or not since_epoch:
         return None
     try:
-        start = datetime.fromtimestamp(float(since_epoch))
+        start = _usage_local_time(float(since_epoch))
     except (TypeError, ValueError, OverflowError, OSError):
         return None
     start_day = start.date().isoformat()
@@ -6638,7 +6862,7 @@ def _codex_used_since(days, since_epoch):
     return total
 
 
-def _codex_quota_values(limits, now_epoch=None, consumed=None):
+def _codex_quota_values(limits, now_epoch=None, consumed=None, *, updated=None):
     """Map Codex rate-limit slots by duration; primary/secondary roles can change.
 
     consumed = {"p5": n, "pw": n}:该窗口 resets_at 之后本机又消耗了多少 token。
@@ -6661,6 +6885,11 @@ def _codex_quota_values(limits, now_epoch=None, consumed=None):
     for pct_key, reset_key in (("p5", "r5"), ("pw", "rw")):
         reset = values[reset_key]
         if not reset or now_epoch <= reset:
+            # A live request can fail while a cached reset is still days away.
+            # Keep the last actual reading visible, but never record it as a new observation.
+            if (values[pct_key] is not None and updated is not None
+                    and not -300 <= now_epoch - updated <= _QUOTA_EXHAUSTED_RECHECK_TTL):
+                values[f"{pct_key}_stale"] = True
             continue
         # 窗口已经翻篇。此后一个 token 都没用 = 确实回满了;用过 = 这份读数已经
         # 失真,标出来让界面说"已过期"。谎报满额比承认不知道危险得多(issue #63)。
@@ -6834,12 +7063,41 @@ def _parse_proto_fields(data):
 
 # Antigravity 2.36.0 的本机 protobuf 描述符与生成记录一致：
 # 1 = 单次生成记录,其中 19=模型名,
-#     4={2:输入(不含缓存), 3:输出(含思考), 5:缓存读, 9:思考, 10:回复},本机 38/38 条满足 3 = 9 + 10,
+#     4={2:输入(不含缓存), 3:输出(含思考), 5:缓存读, 7:响应 ID, 9:思考, 10:回复},本机 38/38 条满足 3 = 9 + 10,
 #     11=首字延迟、12=首字到结束的流式时长(google.protobuf.Duration{1:秒, 2:纳秒}),
 # 9→4→1 = 生成开始时间(秒)。Google 一改编号这里就会静默解出错数,所以下面做了上界校验。
 # 速度 = (回复 + 思考) token / 完整流式时长，包含流中的思考。首个流式 token 之前的等待单列 TTFT。
 _ANTIGRAVITY_MAX_TOKENS = 100_000_000  # 单次生成的 token 上界,超了就是解析错位
 _ANTIGRAVITY_MIN_TS = 1_577_836_800    # 2020-01-01,更早的时间戳必然是错位
+_ANTIGRAVITY_MAX_RESPONSE_ID_LEN = 128
+_ANTIGRAVITY_LEDGER_SOURCE = "\0antigravity-db"
+_ANTIGRAVITY_LEDGER_SOURCE_ID = hashlib.sha256(_ANTIGRAVITY_LEDGER_SOURCE.encode()).hexdigest()
+_ANTIGRAVITY_DEDUP_LEDGER_SCHEMA = 1
+
+
+def _antigravity_response_id(raw):
+    if not isinstance(raw, bytes) or not raw:
+        return None
+    try:
+        value = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    if not value or len(value) > _ANTIGRAVITY_MAX_RESPONSE_ID_LEN:
+        return None
+    if not value.isprintable() or value != value.strip():
+        return None
+    return value
+
+
+def _antigravity_event_identity(sid, event):
+    key = event.get("response_key")
+    if isinstance(key, str) and len(key) == 32:
+        return key
+    response_id = event.get("response_id")
+    if isinstance(response_id, str) and response_id and len(response_id) <= _ANTIGRAVITY_MAX_RESPONSE_ID_LEN \
+            and response_id.isprintable() and response_id == response_id.strip():
+        return hashlib.sha256(("resp:" + response_id).encode()).hexdigest()[:32]
+    return hashlib.sha256((sid + ":" + str(event["id"])).encode()).hexdigest()[:32]
 
 
 def _proto_duration_seconds(data):
@@ -6853,13 +7111,14 @@ def _proto_duration_seconds(data):
 
 
 def _antigravity_gen_step(record, fallback_ts=None):
-    """解一条生成记录 → (model, input, output, cached, thoughts, ts_sec, timing);解不出返回 None。
+    """解一条生成记录 → (model, input, output, cached, thoughts, ts_sec, timing, response_id);解不出返回 None。
 
     output 只算回复部分（字段 4.3 已含思考，再加 thoughts 会算两遍）；
     timing = (首字延迟秒, 流式秒)，记录里没有就是 None。"""
     model = "unknown"
     inp = out = cached = thoughts = 0
     response = None
+    response_id = None
     ts_sec = None
     ttft = stream = None
     for sfn, swt, sval in _parse_proto_fields(record):
@@ -6876,6 +7135,9 @@ def _antigravity_gen_step(record, fallback_ts=None):
                 pass
         elif sfn == 4 and swt == 2:
             for tfn, twt, tval in _parse_proto_fields(sval):
+                if tfn == 7 and twt == 2:
+                    response_id = _antigravity_response_id(tval)
+                    continue
                 if twt != 0:
                     continue
                 if tfn == 2:
@@ -6905,7 +7167,7 @@ def _antigravity_gen_step(record, fallback_ts=None):
         model = "unknown"
     out = response if response is not None else max(out - thoughts, 0)
     timing = (ttft, stream) if ttft is not None and stream is not None else None
-    return model, inp, out, cached, thoughts, ts_sec, timing
+    return model, inp, out, cached, thoughts, ts_sec, timing, response_id
 
 
 def _decode_packed_varints(data):
@@ -7007,13 +7269,13 @@ def _antigravity_metadata_events(rows, sid, step_timestamps):
                 step = None
             if step is None:
                 continue
-            model, inp, out, cached, thoughts, ts_sec, timing = step
+            model, inp, out, cached, thoughts, ts_sec, timing, response_id = step
             iso_ts = datetime.fromtimestamp(ts_sec, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             if iso_ts > max_ts:
                 max_ts = iso_ts
             if len(events) >= 100_000:
                 return None
-            events.append({
+            event = {
                 "timing": list(timing) if timing else None,
                 "id": f"{sid}.db:{idx}:{record_index}",
                 "timestamp": iso_ts,
@@ -7024,7 +7286,10 @@ def _antigravity_metadata_events(rows, sid, step_timestamps):
                     "cached": cached,
                     "thoughts": thoughts,
                 },
-            })
+            }
+            if response_id is not None:
+                event["response_key"] = hashlib.sha256(("resp:" + response_id).encode()).hexdigest()[:32]
+            events.append(event)
             record_index += 1
 
     if not events:
@@ -7032,6 +7297,7 @@ def _antigravity_metadata_events(rows, sid, step_timestamps):
     return {
         "sid": sid,
         "db_identity_checked": True,
+        "response_id_checked": True,
         "updated": max_ts,
         "rank": 3,
         "events": events,
@@ -7200,7 +7466,7 @@ def _gemini_session_days(events, price_for):
         dt = parse_ts(event.get("timestamp", ""))
         if dt is None:
             continue
-        dt = dt.astimezone()
+        dt = _usage_local_time(dt.timestamp())
         tokens = event.get("tokens") or {}
         model = event.get("model") or "unknown"
         inp = int(tokens.get("input", 0) or 0)
@@ -7275,7 +7541,117 @@ def _gemini_cached_days(entry, path, zone, price_for, cache):
     return summary["days"]
 
 
+def _antigravity_retained_days(events, price_for):
+    days = {}
+    for row in (events or {}).values():
+        if not isinstance(row, list) or len(row) != 6:
+            continue
+        stamp, model, inp, out, cached, thoughts = row
+        if (type(stamp) is not int or not isinstance(model, str)
+                or not model.isprintable() or len(model) > 120
+                or any(type(n) is not int or not 0 <= n <= _ANTIGRAVITY_MAX_TOKENS
+                       for n in (inp, out, cached, thoughts)) or cached > inp):
+            continue
+        try:
+            dt = _usage_local_time(stamp)
+        except (OSError, OverflowError, ValueError):
+            continue
+        cost = _gemini_event_cost(price_for(model), inp, out, cached, thoughts)
+        day_key = dt.date().isoformat()
+        day = days.setdefault(
+            day_key, {"in": 0, "out": 0, "cached": 0, "thoughts": 0,
+                      "cost": 0.0, "models": {}, "hours": [0] * 24,
+                      "_ledger_version": _GEMINI_PARSE_VERSION,
+                      "_role_pricing_version": _ANTIGRAVITY_ROLE_PRICING_VERSION})
+        day["in"] += inp; day["out"] += out; day["cached"] += cached
+        day["thoughts"] += thoughts; day["cost"] += cost
+        day["hours"][dt.hour] += inp + out + thoughts
+        model_usage = day["models"].setdefault(
+            model, {"in": 0, "out": 0, "cached": 0, "thoughts": 0, "cost": 0.0})
+        model_usage["in"] += inp; model_usage["out"] += out
+        model_usage["cached"] += cached; model_usage["thoughts"] += thoughts
+        model_usage["cost"] += cost
+    return days
+
+
+def _antigravity_migrate_days(prefixes, days, failed):
+    """Replace identified DB sources only for covered dates, preserving independent CLI sources."""
+    if not prefixes or not days:
+        return
+    ledger = _load_ledger()
+    stored = ledger.get("tools", {}).get("gemini", {})
+    changed_days = set()
+    for dk in stored.keys() & days.keys():
+        sources = stored[dk].get("_sources") or {}
+        old = {key: value for key, value in sources.items()
+               if key != _ANTIGRAVITY_LEDGER_SOURCE_ID and key[:32] in prefixes}
+        if not old:
+            continue
+        # An I/O failure or partially read session is insufficient evidence to
+        # reduce the ledger. Retry the migration when the event store is healthy.
+        if failed or any(_ledger_token_sum(row) > _ledger_token_sum(days[dk]) for row in old.values()):
+            days.pop(dk)
+            continue
+        legacy = sources.get("legacy")
+        if (isinstance(legacy, dict) and not legacy.get("perf")
+                and not _ledger_token_sum(legacy) and abs(legacy.get("cost", 0.0)) < 1e-9):
+            old["legacy"] = legacy
+        _LEDGER_CACHE.setdefault("ag_replaced", {})[dk] = old
+        kept = {key: value for key, value in sources.items() if key not in old}
+        stored[dk] = _ledger_merge_sources({}, kept, "gemini")
+        changed_days.add(dk)
+    if changed_days:
+        ledger["gemini_antigravity_dedup_schema"] = _ANTIGRAVITY_DEDUP_LEDGER_SCHEMA
+        _ledger_mark_dirty(changed_days)
+
+
+def _antigravity_live_summary(sessions, owners, retained, cutoff):
+    """Build small daily aggregates on a cache miss, keeping shared responses unattributed."""
+    live_days, profile_days, perf = {}, {}, {}
+    unique, attribution = {}, {}
+    for sid, (_, _, entry) in sessions.items():
+        if entry.get("rank") != 3:
+            continue
+        seen_days = set()
+        for event in entry.get("events") or ():
+            if not isinstance(event, dict) or not event.get("id"):
+                continue
+            key = _antigravity_event_identity(sid, event)
+            owner = owners.get(sid)
+            if owners:
+                attribution[key] = owner if attribution.get(key, owner) == owner else None
+            existing = unique.get(key)
+            if existing is None or (not existing[0].get("timing") and event.get("timing")):
+                dt = parse_ts(event.get("timestamp", ""))
+                if dt is None:
+                    continue
+                stamp = int(dt.timestamp())
+                day = _usage_local_time(stamp).date().isoformat()
+                unique[key] = (event, day, stamp)
+            seen_days.add(unique[key][1])
+        for day in seen_days:
+            live_days.setdefault(day, []).append(sid)
+    for key, (event, day, stamp) in unique.items():
+        tokens = event.get("tokens") or {}
+        inp, out, cached, thoughts = (int(tokens.get(field) or 0)
+                                      for field in ("input", "output", "cached", "thoughts"))
+        model = event.get("model") or "unknown"
+        # The cycle store has a rolling retention horizon. The all-time
+        # dashboard must still count older events from a newly discovered DB.
+        if stamp < cutoff:
+            retained.setdefault(key, [stamp, model, inp, out, cached, thoughts])
+        timing = event.get("timing")
+        if timing:
+            _perf_add(perf.setdefault(day, {}), model, out + thoughts, timing[1], timing[0])
+        label = attribution.get(key)
+        if label is not None:
+            amounts = profile_days.setdefault(label, {})
+            amounts[day] = amounts.get(day, 0) + inp + out + thoughts
+    return live_days, profile_days, perf
+
+
 def scan_gemini(bounds, cache):
+    _observe_usage_zone()
     _reprice_antigravity_ledger(cache.get("_pricing_changed_models") or ())
     ledger_touch("gemini")
     fc = cache.setdefault("gemini", {})
@@ -7297,7 +7673,9 @@ def scan_gemini(bounds, cache):
         # Released caches already store the full stream. Refresh only the local
         # preview that subtracted thinking from its cached per-request durations.
         if (entry and entry.get("sig") == signature and entry.get("v") in (_GEMINI_PARSE_VERSION, _GEMINI_PACKED_VERSION)
-                and (not is_db or (entry.get("db_identity_checked") and entry.get("reply_timing_v") != 1))):
+                and (not is_db or (entry.get("db_identity_checked")
+                                   and entry.get("response_id_checked")
+                                   and entry.get("reply_timing_v") != 1))):
             continue
         parsed = _load_gemini_usage_file(path)
         if parsed is None:
@@ -7308,7 +7686,8 @@ def scan_gemini(bounds, cache):
         fc[path] = parsed
         cache["_dirty"] = True
 
-    _remember_antigravity_quota_usage(fc, scan_cache=cache)
+    ag_meta = {}
+    ag_retained_events = _remember_antigravity_quota_usage(fc, scan_cache=cache, out_meta=ag_meta)
     for path in stale:
         fc.pop(path, None)
         cache["_dirty"] = True
@@ -7330,13 +7709,65 @@ def scan_gemini(bounds, cache):
 
     source_days = {}
     live_sessions = {}
+    db_sessions = {}
     price_for = lru_cache(maxsize=None)(gemini_price)
     zone = [_local_timezone_name(), list(_time.tzname), _time.timezone, _time.altzone]
-    for sid, (_, path, entry) in sessions.items():
+    for sid, row in sessions.items():
+        _, path, entry = row
+        if entry.get("rank") == 3:
+            db_sessions[sid] = row
+            continue
         days = _gemini_cached_days(entry, path, zone, price_for, cache)
         source_days[sid] = days
         for day_key in days:
             live_sessions.setdefault(day_key, set()).add(sid)
+
+    # Include active sessions and their profile ownership. The retained file
+    # can stay unchanged when a DB is removed or a profile is reassigned.
+    stamp = ag_meta.get("stamp")
+    profile_key = hashlib.sha256(json.dumps(sorted(
+        (sid, owners.get(sid)) for sid in db_sessions)).encode()).hexdigest()
+    summary = cache.get("_antigravity_day_summary")
+    valid = (stamp is not None and isinstance(summary, dict)
+             and summary.get("stamp") == stamp and summary.get("zone") == zone
+             and summary.get("profiles") == profile_key
+             and summary.get("version") == _ANTIGRAVITY_ROLE_PRICING_VERSION
+             and all(isinstance(summary.get(k), dict) for k in ("days", "prices", "live", "attribution"))
+             and all(price_for(model) == price for model, price in summary["prices"].items()))
+    if not valid:
+        if ag_meta.get("skipped_warm"):
+            ag_retained_events = _remember_antigravity_quota_usage(fc, out_meta=ag_meta)
+        # An unavailable store can still supply live-only data without
+        # removing older ledger sources or advancing the cache checkpoint.
+        cutoff = float("inf") if ag_meta.get("failed") else ag_meta.get("cutoff", 0)
+        live, attribution, perf = _antigravity_live_summary(db_sessions, owners, ag_retained_events, cutoff)
+        ag_days = _antigravity_retained_days(ag_retained_events, price_for)
+        for dk, stats in perf.items():
+            if dk in ag_days:
+                ag_days[dk]["perf"] = stats
+        summary = {
+            "stamp": stamp, "zone": zone, "profiles": profile_key,
+            "version": _ANTIGRAVITY_ROLE_PRICING_VERSION,
+            "prices": {model: price_for(model) for day in ag_days.values() for model in day["models"]},
+            "days": ag_days, "live": live, "attribution": attribution,
+            "legacy_sources": ag_meta.get("legacy_sources", []),
+        }
+        if stamp and not ag_meta.get("failed"):
+            cache["_antigravity_day_summary"] = summary
+            cache["_dirty"] = True
+    for dk, sids in summary["live"].items():
+        live_sessions.setdefault(dk, set()).update(sids)
+    ag_days = {dk: dict(day) for dk, day in summary["days"].items()}
+    if ag_days:
+        prefixes = set(summary.get("legacy_sources") or ())
+        prefixes.update(hashlib.sha256(str(sid).encode()).hexdigest()[:32] for sid in db_sessions)
+        _antigravity_migrate_days(prefixes, ag_days, ag_meta.get("failed"))
+        stored = _load_ledger().get("tools", {}).get("gemini", {})
+        for dk, day in ag_days.items():
+            previous = (stored.get(dk, {}).get("_sources") or {}).get(_ANTIGRAVITY_LEDGER_SOURCE_ID, {})
+            if previous.get("perf") and not day.get("perf"):
+                day["perf"] = previous["perf"]
+        source_days[_ANTIGRAVITY_LEDGER_SOURCE] = ag_days
 
     B = {k: {"in": 0, "out": 0, "cached": 0, "thoughts": 0, "cost": 0.0,
              "models": {}, "sessions": set()}
@@ -7375,10 +7806,17 @@ def scan_gemini(bounds, cache):
     if profiles:
         by_profile = {label: dict.fromkeys(RANGE_KEYS, 0) for label in profiles}
         for sid, days_by_session in source_days.items():
+            if sid == _ANTIGRAVITY_LEDGER_SOURCE:
+                continue
             owner = owners[sid]
             if owner is not None:
                 for dk, day in days_by_session.items():
                     amount = _gemini_token_total(day)
+                    for key in classify_date(date.fromisoformat(dk), bounds):
+                        by_profile[owner][key] += amount
+        for owner, amounts in summary["attribution"].items():
+            if owner in by_profile:
+                for dk, amount in amounts.items():
                     for key in classify_date(date.fromisoformat(dk), bounds):
                         by_profile[owner][key] += amount
         unassigned = {key: max(0, _gemini_token_total(B[key]) - sum(row[key] for row in by_profile.values()))
@@ -20541,7 +20979,8 @@ def _scan_usage(*, local_only, opencode_go_quota=False, project_cache_only=False
     cur = cc["cur"]
     cur_total = cur["in"] + cur["out"] + cur["cr"] + cur["cw"]
 
-    quota = _codex_quota_values(cx["limits"], consumed=cx.get("limits_consumed"))
+    quota = _codex_quota_values(cx["limits"], consumed=cx.get("limits_consumed"),
+                                updated=cx.get("limits_updated"))
     p5, pw = quota["p5"], quota["pw"]
     r5, rw = quota["r5"], quota["rw"]
     skydive = _safe_scan("skydive", lambda: scan_skydive(bounds, rw), lambda: None, errors)
@@ -20973,7 +21412,8 @@ def write_sync_snapshot():
     # 账本随快照进同步仓:异地备份,本地账本丢失时可自愈恢复
     ledger = _load_ledger()
     if ledger.get("tools"):
-        d["_ledger"] = ledger
+        # Travel history is local to this device.
+        d["_ledger"] = {k: v for k, v in ledger.items() if k != "_usage_calendar"}
     # 周期边界推不出来,只有观测到的那台机器知道 —— 不发布,别的机器就永远补不齐历史。
     anchors = _load_quota_anchors()
     if anchors:
@@ -21802,9 +22242,40 @@ def _arg_period(default="all"):
     return period
 
 
+class _DayWindow(str):
+    """Period lower bound that also knows the last day of the period.
+
+    Every period filter in this file is written as `day < cutoff` (skip the day)
+    or `day >= cutoff` (keep it), where both sides are ISO date strings. A fixed
+    calendar year needs an upper bound as well. Rather than touching each of
+    those filters, this str subclass answers the two comparisons for the whole
+    window: Python asks the right-hand operand first when it is a subclass of
+    the left-hand one, so `day < window` is true for days on either side of the
+    window and `day >= window` is true only inside it. Everywhere else the value
+    behaves as its first day, e.g. when it is written out as `first_day`.
+    """
+
+    def __new__(cls, first_day, last_day):
+        window = super().__new__(cls, first_day)
+        window.last_day = last_day
+        return window
+
+    def __gt__(self, day):  # reflected form of `day < window`
+        return str.__lt__(day, self) or str.__gt__(day, self.last_day)
+
+    def __le__(self, day):  # reflected form of `day >= window`
+        return str.__ge__(day, self) and str.__le__(day, self.last_day)
+
+    __hash__ = str.__hash__
+
+
 def _period_cutoff(period):
     cutoff = None
     today = date.today()
+    if isinstance(period, str) and re.fullmatch(r"\d{4}", period):
+        # A fixed calendar year, e.g. "2026". Unlike "365d" it does not roll
+        # over on 1 January, so last year's review stays reachable.
+        return _DayWindow(f"{period}-01-01", f"{period}-12-31")
     if period == "1d":
         cutoff = today.isoformat()
     elif period == "7d":
@@ -21852,7 +22323,42 @@ def _cny_breakdown(cache, cutoff=None):
     return daily, models, daily_tools
 
 
-def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None):
+def _note_usage_year(years, day_key, day, tool=None):
+    """Index live and retained history while scanning it, without another ledger traversal."""
+    if years is None or not isinstance(day_key, str) or len(day_key) != 10:
+        return
+    prefix = day_key[:4]
+    if prefix in years or not isinstance(day, dict) or _ledger_token_sum(day, tool) <= 0:
+        return
+    try:
+        date.fromisoformat(day_key)
+    except ValueError:
+        return
+    years.add(prefix)
+
+
+def _cursor_receipt_days(cache, cutoff, years=None):
+    """One account snapshot, never a contribution from each synced device."""
+    if years is None and not isinstance(cutoff, _DayWindow):
+        return {}
+    selected = {}
+    for key, day in (cache.get(_CURSOR_PROVIDER_DAYS_CACHE_KEY) or {}).items():
+        if not isinstance(day, dict) or not isinstance(key, str) or len(key) != 10:
+            continue
+        try:
+            date.fromisoformat(key)
+        except ValueError:
+            continue
+        if _provider_usage_int(day.get("tokens")) <= 0:
+            continue
+        if years is not None:
+            years.add(key[:4])
+        if isinstance(cutoff, _DayWindow) and key >= cutoff:
+            selected[key] = day
+    return selected
+
+
+def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None, _years=None):
     """按天+按模型的成本 JSON 数据,从扫描缓存聚合。"""
     cutoff = _period_cutoff(period)
     if refresh:
@@ -21862,13 +22368,21 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
     models = {}
     live_tool_tokens = {}   # {day: {ledger工具名: 实时token}},供账本逐工具高水位合并
 
+    def outside_period(dk, row, tool=None):
+        if cutoff and dk < cutoff:
+            # These dates are absent from the returned daily rows but still
+            # belong in the year picker. Never reaggregate their models.
+            _note_usage_year(_years, dk, row, tool)
+            return True
+        return False
+
     def _add_day_tokens(d, dk, tool, amount):
         d["tokens"] += amount
         per_tool = live_tool_tokens.setdefault(dk, {})
         per_tool[tool] = per_tool.get(tool, 0) + amount
 
     _empty = lambda: {"claude": 0.0, "codex": 0.0, "codex_reserve": 0.0,
-                       "gemini": 0.0, "grok": 0.0,
+                       "gemini": 0.0, "grok": 0.0, "cursor": 0.0,
                        "zcode": 0.0, "mimocode": 0.0, "deveco": 0.0, "devin": 0.0, "minimax": 0.0,
                        "pi": 0.0,
                        "workbuddy": 0.0, "workbuddy_ai": 0.0, "codebuddy": 0.0,
@@ -21893,7 +22407,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
 
     for fp, entry in cache.get("claude", {}).items():
         for dk, day in entry.get("days", {}).items():
-            if cutoff and dk < cutoff:
+            if outside_period(dk, day):
                 continue
             d = days.setdefault(dk, _empty())
             d["claude"] += day.get("cost", 0)
@@ -21911,7 +22425,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
 
     main_days, reserve_days = _codex_days if _codex_days is not None else _codex_accounted_day_pools(cache, cutoff)
     for dk, day in main_days.items():
-        if cutoff and dk < cutoff:
+        if outside_period(dk, day):
             continue
         d = days.setdefault(dk, _empty())
         d["codex"] += day.get("cost", 0)
@@ -21930,7 +22444,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
                 model[key] += mv.get(key, 0)
 
     for dk, day in reserve_days.items():
-        if cutoff and dk < cutoff:
+        if outside_period(dk, day):
             continue
         d = days.setdefault(dk, _empty())
         d["codex_reserve"] += day.get("cost", 0)
@@ -21950,7 +22464,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
                 model[key] += mv.get(key, 0)
 
     for dk, day in cache.get(_GEMINI_DAYS_CACHE_KEY, {}).items():
-        if cutoff and dk < cutoff:
+        if outside_period(dk, day):
             continue
         d = days.setdefault(dk, _empty())
         d["gemini"] += day.get("cost", 0)
@@ -21971,14 +22485,14 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
         if not isinstance(entry, dict):
             continue
         for dk, day in entry.get("days", {}).items():
-            if cutoff and dk < cutoff:
+            if outside_period(dk, day):
                 continue
             d = days.setdefault(dk, _empty())
             d["prime_agent"] += day.get("cost", 0)
             d["pa_in"] += day.get("in", 0); d["pa_out"] += day.get("out", 0)
             d["pa_cr"] += day.get("cr", 0); d["pa_cw"] += day.get("cw", 0)
             d["pa_reason"] += day.get("reason", 0)
-            d["tokens"] += token_total(day)
+            _add_day_tokens(d, dk, "prime_agent", token_total(day))
             for model_name, usage in day.get("models", {}).items():
                 name = f"{nice_model(model_name)} (Prime Agent)"
                 model = models.setdefault(name, {"cost": 0.0, "in": 0, "out": 0,
@@ -21989,7 +22503,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
                     model[key] += usage.get(key, 0)
 
     for dk, day in cache.get(_GROK_DAYS_CACHE_KEY, {}).items():
-        if cutoff and dk < cutoff:
+        if outside_period(dk, day):
             continue
         d = days.setdefault(dk, _empty())
         d["grok"] += day.get("cost", 0)
@@ -22008,7 +22522,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
 
     for fp, entry in cache.get("pi", {}).items():
         for dk, day in entry.get("days", {}).items():
-            if cutoff and dk < cutoff:
+            if outside_period(dk, day):
                 continue
             d = days.setdefault(dk, _empty())
             d["pi"] += day.get("cost", 0)
@@ -22024,7 +22538,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
                     m[key] += mv.get(key, 0)
 
     for dk, day_data in _iter_cached_token_days(cache.get("opencode", {})):
-        if cutoff and dk < cutoff:
+        if outside_period(dk, day_data):
             continue
         d = days.setdefault(dk, _empty())
         d["opencode"] += day_data.get("cost", 0)
@@ -22040,7 +22554,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
                              ("deveco", "DevEco Code"),
                              ("devin", "Devin"), ("minimax", "MiniMax Code")):
         for dk, day_data in _iter_cached_token_days(cache.get(tool_key, {})):
-            if cutoff and dk < cutoff:
+            if outside_period(dk, day_data):
                 continue
             d = days.setdefault(dk, _empty())
             d[tool_key] += day_data.get("cost", 0)
@@ -22060,7 +22574,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
             ("codebuddy", "cb", "CodeBuddy")):
         for _, _, record in _iter_workbuddy_records(cache.get(tool_key, {})):
             dk = record.get("date")
-            if not dk or (cutoff and dk < cutoff):
+            if not dk or outside_period(dk, record):
                 continue
             d = days.setdefault(dk, _empty())
             d[tool_key] += record.get("cost", 0)
@@ -22082,7 +22596,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
 
     for _, _, record in _iter_deepseek_harness_records(cache.get("deepseek_harness", {})):
         dk = record.get("date")
-        if not dk or (cutoff and dk < cutoff):
+        if not dk or outside_period(dk, record):
             continue
         d = days.setdefault(dk, _empty())
         d["deepseek_harness"] += record.get("cost", 0)
@@ -22103,7 +22617,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
         dk = entry.get("date")
         if not dk:
             continue
-        if cutoff and dk < cutoff:
+        if outside_period(dk, entry):
             continue
         d = days.setdefault(dk, _empty())
         d["qwencode"] += entry.get("cost", 0)
@@ -22121,7 +22635,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
         if not isinstance(entry, dict):
             continue
         for dk, day in entry.get("days", {}).items():
-            if cutoff and dk < cutoff:
+            if outside_period(dk, day):
                 continue
             d = days.setdefault(dk, _empty())
             _add_day_tokens(d, dk, "kimicode", token_total(day))
@@ -22137,7 +22651,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
         if not isinstance(entry, dict):
             continue
         for dk, day in entry.get("days", {}).items():
-            if cutoff and dk < cutoff:
+            if outside_period(dk, day, "musecode"):
                 continue
             d = days.setdefault(dk, _empty())
             d["musecode"] += day.get("cost", 0)
@@ -22155,7 +22669,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
         if not isinstance(entry, dict):
             continue
         for dk, day in entry.get("days", {}).items():
-            if cutoff and dk < cutoff:
+            if outside_period(dk, day):
                 continue
             d = days.setdefault(dk, _empty())
             d["cmdcode"] += day.get("cost", 0)
@@ -22171,7 +22685,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
 
     for fp, entry in cache.get("hermes", {}).items():
         for dk, day in entry.get("days", {}).items():
-            if cutoff and dk < cutoff:
+            if outside_period(dk, day):
                 continue
             d = days.setdefault(dk, _empty())
             d["hermes"] += day.get("cost", 0)
@@ -22186,7 +22700,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
                     model[key] += mv.get(key, 0)
 
     for dk, day in cache.get("openclaw", {}).get("_selected_days", {}).items():
-        if cutoff and dk < cutoff:
+        if outside_period(dk, day, "openclaw"):
             continue
         d = days.setdefault(dk, _empty())
         d["openclaw"] += day.get("cost", 0)
@@ -22203,7 +22717,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
     for fp, entry in cache.get("qoder", {}).items():
         model_name = entry.get("model") or "QoderWork"
         for dk, day in entry.get("days", {}).items():
-            if cutoff and dk < cutoff:
+            if outside_period(dk, day):
                 continue
             d = days.setdefault(dk, _empty())
             input_tokens = day.get("in", 0)
@@ -22219,7 +22733,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
     for fp, entry in cache.get("qoder_ide", {}).items():
         model_name = entry.get("model") or "Qoder"
         for dk, day in entry.get("days", {}).items():
-            if cutoff and dk < cutoff:
+            if outside_period(dk, day):
                 continue
             d = days.setdefault(dk, _empty())
             input_total = day.get("in", 0)
@@ -22234,7 +22748,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
 
     for qcli_tool, (_root, _env, qcli_label) in _QODERCLI_DIRS.items():
         for dk, day in _qodercli_usage_days(cache.get(qcli_tool, {})).items():
-            if cutoff and dk < cutoff:
+            if outside_period(dk, day):
                 continue
             d = days.setdefault(dk, _empty())
             _add_day_tokens(d, dk, qcli_tool, token_total(day))
@@ -22254,17 +22768,26 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
         "claude", "codex", "codex_reserve", "gemini", "grok", "hermes", "openclaw", "zcode",
         "mimocode", "deveco", "devin", "minimax", "pi", "workbuddy", "workbuddy_ai", "codebuddy",
         "deepseek_harness",
-        "opencode", "qwencode", "musecode", "cmdcode", "copilot"))
+        "opencode", "qwencode", "musecode", "cmdcode", "copilot", "prime_agent"))
     for tool, tool_days in _load_ledger().get("tools", {}).items():
-        if not isinstance(tool_days, dict):
+        if tool == "cursor" or not isinstance(tool_days, dict):
             continue
         column = tool if tool in _LEDGER_COST_COLUMNS else None
         for dk, day in tool_days.items():
             if not isinstance(day, dict):
                 continue
-            if cutoff and dk < cutoff:
+            if outside_period(dk, day, tool):
                 continue
             ledger_tok = _ledger_token_sum(day, tool)
+            if tool == "copilot" and isinstance(cutoff, _DayWindow):
+                # Canonical Copilot ledger rows contain non-reasoning output
+                # and reasoning separately. Inputs and API prices are unknown.
+                for model_name, usage in (day.get("models") or {}).items():
+                    name = f"{nice_model(model_name)} (GitHub Copilot)"
+                    model = models.setdefault(name, {"tool": tool, "cost": 0.0, "in": 0,
+                                                     "out": 0, "reason": 0})
+                    for field in ("out", "reason"):
+                        model[field] += usage.get(field, 0)
             cost = day.get("cost")
             ledger_cost = (float(cost) if isinstance(cost, (int, float))
                            and not isinstance(cost, bool) else 0.0)
@@ -22276,17 +22799,27 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
             d = days.setdefault(dk, _empty())
             live_tok = live_tool_tokens.get(dk, {}).get(tool, 0)
             if ledger_tok > live_tok:
-                d["tokens"] += ledger_tok - live_tok
+                _add_day_tokens(d, dk, tool, ledger_tok - live_tok)
             if column and ledger_cost > d[column]:
                 d[column] = ledger_cost
             if tool == "codebuddy" and ledger_credits > d["cb_credits"]:
                 d["cb_credits"] = ledger_credits
 
+    # Only calendar-year receipts include account usage. The rolling periods
+    # and "all" are summed across devices by SyncManager and must stay local.
+    cursor_days = _cursor_receipt_days(cache, cutoff, _years)
+    for dk, day in cursor_days.items():
+        d = days.setdefault(dk, _empty())
+        _add_day_tokens(d, dk, "cursor", _provider_usage_int(day["tokens"]))
+        d["cursor"] = max(0.0, _provider_number(day.get("cost")) or 0.0)
+
     codex_total = sum(d["codex"] for d in days.values())
     codex_in = sum(d["x_in"] for d in days.values())
     codex_out = sum(d["x_out"] for d in days.values())
     codex_reason = sum(d["x_reason"] for d in days.values())
-    if codex_total > 0 and not any(v.get("tool") == "codex" for v in models.values()):
+    # Never label unattributed history as a particular GPT model in a shared year review.
+    if (not isinstance(cutoff, _DayWindow) and codex_total > 0
+            and not any(v.get("tool") == "codex" for v in models.values())):
         models["GPT-5.5 (Codex)"] = {"cost": round(codex_total, 2), "in": codex_in, "out": codex_out,
                                       "reason": codex_reason, "tool": "codex"}
     reserve_total = sum(d["codex_reserve"] for d in days.values())
@@ -22320,6 +22853,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
               "cmdcode": round(v["cmdcode"], 2),
               "copilot": round(v["copilot"], 2),
               "prime_agent": round(v["prime_agent"], 2),
+              **({"cursor": round(v["cursor"], 2)} if isinstance(cutoff, _DayWindow) else {}),
               "total": round(v["claude"] + v["codex"] + v["codex_reserve"]
                              + v["gemini"] + v["grok"] + v["zcode"]
                              + v["mimocode"] + v["deveco"] + v["pi"] + v["workbuddy"] + v["workbuddy_ai"]
@@ -22327,7 +22861,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
                              + v["deepseek_harness"] + v["opencode"] + v["qwencode"]
                              + v["kimicode"] + v["musecode"] + v["cmdcode"] + v["copilot"]
                              + v["prime_agent"] + v["hermes"]
-                             + v["openclaw"] + v["devin"] + v["minimax"], 2),
+                             + v["openclaw"] + v["devin"] + v["minimax"] + v["cursor"], 2),
               "c_in": v["c_in"], "c_out": v["c_out"], "c_cr": v["c_cr"], "c_cw": v["c_cw"],
               "x_in": v["x_in"], "x_out": v["x_out"], "x_cached": v["x_cached"], "x_reason": v["x_reason"],
               "xr_in": v["xr_in"], "xr_out": v["xr_out"],
@@ -22412,10 +22946,12 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
         model_list.extend(account_model_rows((
             (_grok_bot_usage_days_with_exports(cache.get(grok_bot_cache_key)), "grok_bot", None),
         )))
-    provider_model_list = account_model_rows((
-        (cache.get(_CURSOR_PROVIDER_DAYS_CACHE_KEY) or {}, "cursor", "Cursor 账号"),
-        (cache.get(_ZAI_PROVIDER_DAYS_CACHE_KEY) or {}, "zai", "z.ai 账号"),
-    ))
+    providers = [(cache.get(_ZAI_PROVIDER_DAYS_CACHE_KEY) or {}, "zai", "z.ai 账号")]
+    if isinstance(cutoff, _DayWindow):
+        model_list.extend(account_model_rows(((cursor_days, "cursor", "Cursor"),)))
+    else:
+        providers.append((cache.get(_CURSOR_PROVIDER_DAYS_CACHE_KEY) or {}, "cursor", "Cursor 账号"))
+    provider_model_list = account_model_rows(providers)
 
     cny_days, cny_models, cny_tools = _cny_breakdown(cache, cutoff)
     for day in daily:
@@ -22424,7 +22960,23 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
     for model in model_list:
         base_name = model["name"].rsplit(" (", 1)[0]
         model["cost_cny"] = cny_models.get((model["tool"], base_name), 0.0)
-    return {"daily": daily, "models": model_list, "provider_models": provider_model_list}
+    result = {"daily": daily, "models": model_list, "provider_models": provider_model_list}
+    if isinstance(cutoff, _DayWindow):
+        # The ledger can retain tool totals after individual model rows disappear.
+        tool_months = {}
+        for day_key, per_tool in live_tool_tokens.items():
+            month = int(day_key[5:7]) - 1
+            for tool, tokens in per_tool.items():
+                if tokens > 0:
+                    tool_months.setdefault(tool, [0] * 12)[month] += tokens
+        result["tool_months"] = tool_months
+        result["tool_tokens"] = {tool: sum(months) for tool, months in tool_months.items()}
+        # Keep sub-cent charges until the end of the year. Summing rounded
+        # daily amounts can lose a small user's entire annual estimate.
+        cost_columns = _LEDGER_COST_COLUMNS | {"cursor"}
+        amount = math.fsum(day[key] for day in days.values() for key in cost_columns)
+        result["year_cost"] = amount if 0 < amount < 0.005 else round(amount, 2)
+    return result
 
 
 def daily_costs():
@@ -22454,7 +23006,8 @@ def _streak_info(dates):
     return max_run, cur
 
 
-def build_wrapped(period="all", refresh=True, _cache=None, _codex_days=None, _project_days=None):
+def build_wrapped(period="all", refresh=True, _cache=None, _codex_days=None, _project_days=None,
+                  _year_usage=None):
     """Tokei 回顾数据。汇总全部工具,不联网。"""
     cutoff = _period_cutoff(period)
     if refresh:
@@ -22823,7 +23376,13 @@ def build_wrapped(period="all", refresh=True, _cache=None, _codex_days=None, _pr
     # 让 total/active/streak/busiest/peak 与 peak_days 同口径,避免同页口径分裂。
     # 每日项目与项目足迹同源：谁出现在项目足迹，谁就出现在回顾页，不会一边有
     # 一边没有。账本归档的项目名在下面并入，负责日志被清理后的历史天。
-    project_days = _project_days if _project_days is not None else _project_day_names(cache)
+    if isinstance(cutoff, _DayWindow):
+        # Use the same project sources as the project trail, including Codex, Pi
+        # and multi-project databases. Only basenames belong in the receipt.
+        project_days, proj_tok, proj_cny = _year_projects(cache, cutoff)
+        day_projs = {}
+    else:
+        project_days = _project_days if _project_days is not None else _project_day_names(cache)
     for day_key, names in project_days.items():
         if cutoff and day_key < cutoff:
             continue
@@ -22833,7 +23392,7 @@ def build_wrapped(period="all", refresh=True, _cache=None, _codex_days=None, _pr
     ledger_day_tokens = {}
     ledger_day_cost = {}
     for tool, tool_days in _load_ledger().get("tools", {}).items():
-        if not isinstance(tool_days, dict):
+        if tool == "cursor" or not isinstance(tool_days, dict):
             continue
         for dk, day in tool_days.items():
             if not isinstance(day, dict):
@@ -22848,15 +23407,33 @@ def build_wrapped(period="all", refresh=True, _cache=None, _codex_days=None, _pr
                 ledger_day_cost[dk] = ledger_day_cost.get(dk, 0.0) + float(cost)
             projects = day.get("projects")
             if isinstance(projects, list):  # 账本存档的项目名:日志被清后"那天在干什么"的记忆
-                names = {p for p in projects if isinstance(p, str) and p}
+                names = {os.path.basename(p.rstrip("/")) for p in projects
+                         if isinstance(p, str) and p.strip("/") and p != "?"}
                 if names:
                     day_projs.setdefault(dk, set()).update(names)
     for dk, tok in ledger_day_tokens.items():
         day_tokens[dk] = max(day_tokens.get(dk, 0), tok)
     for dk, cost in ledger_day_cost.items():
         day_cost[dk] = max(day_cost.get(dk, 0.0), cost)
+    if isinstance(cutoff, _DayWindow):
+        # The dashboard reconciles retained usage per tool per day. Applying max
+        # to whole days loses history when a different tool is still live.
+        if _year_usage is None:
+            _year_usage = build_daily_costs(period, refresh=False, _cache=cache, _codex_days=pools)
+        for dk, day in _cursor_receipt_days(cache, cutoff).items():
+            add_hours(dk, day.get("hours"))
+        for row in _year_usage["models"]:
+            if row["tool"] == "cursor":
+                model_tok[row["name"]] = row["tokens"]
+        day_tokens = {row["date"]: row["tokens"] for row in _year_usage["daily"] if row["tokens"] > 0}
+        weekday = [0] * 7
+        for dk, tokens in day_tokens.items():
+            weekday[date.fromisoformat(dk).weekday()] += tokens
+        for names in day_projs.values():
+            for name in names:
+                proj_tok.setdefault(name, [0, 0.0])
     total_tokens = sum(day_tokens.values())
-    total_cost = sum(day_cost.values())
+    total_cost = _year_usage["year_cost"] if isinstance(cutoff, _DayWindow) else sum(day_cost.values())
 
     active = sorted(day_tokens.keys())
     streak_max, streak_cur = _streak_info(active)
@@ -22875,8 +23452,9 @@ def build_wrapped(period="all", refresh=True, _cache=None, _codex_days=None, _pr
     top_model_name, top_model_tok = (max(model_tok.items(), key=lambda kv: kv[1])
                                      if model_tok else ("-", 0))
     projects = sorted(
-        ({"name": p, "tokens": v[0], "cost": round(v[1], 2), "cost_cny": proj_cny.get(p, 0)} for p, v in proj_tok.items()),
-        key=lambda x: -x["tokens"])[:8]
+        ({"name": p, "tokens": v[0], "cost": round(v[1], 2), "cost_cny": proj_cny.get(p, 0)}
+         for p, v in proj_tok.items() if v[0] > 0),
+        key=lambda x: (-x["tokens"], x["name"]))[:8]
     max_projs_day = max((len(s) for s in day_projs.values()), default=0)
     hours_total = sum(hours)
     night = sum(hours[0:6])
@@ -22978,7 +23556,7 @@ def build_wrapped(period="all", refresh=True, _cache=None, _codex_days=None, _pr
 
     return {
         "total_tokens": total_tokens,
-        "total_cost": round(total_cost, 2),
+        "total_cost": total_cost if isinstance(cutoff, _DayWindow) else round(total_cost, 2),
         "cost_cny": sum(_cny_breakdown(cache, cutoff)[0].values()),
         "active_days": len(active),
         "streak_max": streak_max,
@@ -23008,14 +23586,17 @@ def wrapped():
     print(json.dumps(build_wrapped(_arg_period(), refresh=False, _cache=cache), ensure_ascii=False))
 
 
-def _load_dashboard_cache():
+def _load_dashboard_cache(*, local_only=False):
     """复用主刷新生成的扫描缓存；首次运行或缓存损坏时才补一次扫描。"""
     view = _read_scan_view(day_summaries=True)
     if view is not None:
         return view
     cache = _load_scan_cache()
     if cache.get("_dirty"):
-        compute()
+        if local_only:
+            compute(local_only=True)
+        else:
+            compute()
         cache = _load_scan_cache()
     return cache
 
@@ -23033,6 +23614,7 @@ _QUOTA_SELF_DEVICE = "本机"
 _QUOTA_ANCHOR_FILE = os.path.join(HOME, ".tokei", "quota_cycles.json")
 _QUOTA_HISTORY_FILE = os.path.join(HOME, ".tokei", "quota_history.json")
 _ANTIGRAVITY_QUOTA_USAGE_FILE = os.path.join(HOME, ".tokei", "antigravity_quota_usage.json")
+_ANTIGRAVITY_QUOTA_USAGE_VERSION = 2
 _ANTIGRAVITY_QUOTA_USAGE_LOCK = threading.Lock()
 # resets_in_seconds 是整秒截断的,同一个锚点读出来会有几秒抖动。
 _QUOTA_ANCHOR_JITTER = 120
@@ -23090,17 +23672,21 @@ def _antigravity_retention_stamp(path, sources):
         st = os.stat(path)
     except OSError:
         return None
-    return f"{sources}:{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}"
+    return f"{_ANTIGRAVITY_QUOTA_USAGE_VERSION}:{sources}:{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}"
 
 
-def _remember_antigravity_quota_usage(file_cache, now=None, *, scan_cache=None):
+def _remember_antigravity_quota_usage(file_cache, now=None, *, scan_cache=None, out_meta=None):
     """Retain metadata-only DB events separately from the combined Gemini ledger.
 
-    JSON/JSONL Gemini CLI sessions never enter this store. Stable session/event
-    identities deduplicate copied DBs; absent sessions are retained after cleanup.
-    Token components, rather than cached prices, allow later pricing corrections.
+    JSON/JSONL Gemini CLI sessions never enter this store. Provider response IDs
+    deduplicate forked/copied DBs across sessions (falling back to session/event
+    index when absent); absent sessions are retained after cleanup. Token
+    components, rather than cached prices, allow later pricing corrections.
     """
     now = int(datetime.now().timestamp()) if now is None else now
+    cutoff = now - (_QUOTA_CYCLE_HISTORY + 1) * 7 * 86400
+    if out_meta is not None:
+        out_meta["cutoff"] = cutoff
     selected = {}
     for path, entry in (file_cache or {}).items():
         if (not str(path).endswith(".db") or not isinstance(entry, dict)
@@ -23111,13 +23697,16 @@ def _remember_antigravity_quota_usage(file_cache, now=None, *, scan_cache=None):
         if sid not in selected or rank > selected[sid][0]:
             selected[sid] = (rank, entry)
     path = _ANTIGRAVITY_QUOTA_USAGE_FILE
-    state = {"version": 1, "events": {}, "sources": {}}
+    state = {"version": _ANTIGRAVITY_QUOTA_USAGE_VERSION, "events": {}, "sources": {}}
     if not selected and (scan_cache is not None or not os.path.isfile(path)):
+        if out_meta is not None:
+            out_meta["stamp"] = None
         return {}
     # Normal collection only retains events. A cycle-detail request needs the rows themselves.
     sources = None
     if scan_cache is not None and all(entry.get("sig") for _, entry in selected.values()):
-        versions = sorted((sid, rank, entry["sig"]) for sid, (rank, entry) in selected.items())
+        versions = sorted((sid, rank, entry["sig"], bool(entry.get("response_id_checked")))
+                          for sid, (rank, entry) in selected.items())
         sources = hashlib.sha256(json.dumps(versions, separators=(",", ":")).encode()).hexdigest()
     import tempfile
     try:
@@ -23129,23 +23718,42 @@ def _remember_antigravity_quota_usage(file_cache, now=None, *, scan_cache=None):
                 if sources:
                     stamp = _antigravity_retention_stamp(path, sources)
                     if stamp and scan_cache.get("_antigravity_retention_stamp") == stamp:
+                        if out_meta is not None:
+                            out_meta["stamp"] = stamp
+                            out_meta["skipped_warm"] = True
                         return {}
+                legacy_v1 = None
                 try:
                     with open(path, encoding="utf-8") as handle:
                         loaded = json.load(handle)
-                    if (isinstance(loaded, dict) and loaded.get("version") == 1
-                            and isinstance(loaded.get("events"), dict)
+                    if (isinstance(loaded, dict) and isinstance(loaded.get("events"), dict)
                             and isinstance(loaded.get("sources"), dict)):
-                        state = loaded
-                except (OSError, ValueError):
+                        if loaded.get("version") == _ANTIGRAVITY_QUOTA_USAGE_VERSION:
+                            state = loaded
+                        elif loaded.get("version") == 1:
+                            legacy_v1 = loaded
+                        else:
+                            raise OSError("Unknown Antigravity history version")
+                except (FileNotFoundError, ValueError):
                     pass
-                changed = False
-                for sid, (rank, entry) in selected.items():
+                changed = legacy_v1 is not None
+                if legacy_v1 is not None:
+                    legacy_sources = sorted(
+                        str(k) for k in legacy_v1["sources"] if isinstance(k, str) and k
+                    )
+                    if legacy_sources:
+                        state["legacy_sources"] = legacy_sources
+                    state["events"] = legacy_v1["events"]
+                for sid, (rank, entry) in sorted(selected.items()):
                     source = hashlib.sha256(sid.encode()).hexdigest()[:32]
                     signature = str(entry.get("sig") or "")
+                    # The cycle view can run against a legacy scan before the
+                    # first DB reparse. Let that reparse upgrade the same files.
+                    if signature and entry.get("response_id_checked"):
+                        signature = "resp:" + signature
                     previous = state["sources"].get(source)
                     previous_signature = previous.get("sig") if isinstance(previous, dict) else previous
-                    if signature and previous_signature == signature:
+                    if legacy_v1 is None and signature and previous_signature == signature:
                         continue
                     previous_rank = (str(previous.get("updated") or ""), int(previous.get("mtime", 0))) \
                         if isinstance(previous, dict) else None
@@ -23167,8 +23775,15 @@ def _remember_antigravity_quota_usage(file_cache, now=None, *, scan_cache=None):
                         stamp = int(dt.timestamp())
                         if not _ANTIGRAVITY_MIN_TS <= stamp <= now + 300:
                             continue
-                        identity = hashlib.sha256((sid + ":" + str(event["id"])).encode()).hexdigest()[:32]
+                        identity = _antigravity_event_identity(sid, event)
                         row = [stamp, model, *values]
+                        # Retain the v1 key until a corresponding DB row is
+                        # observed, even if the original file returns later.
+                        if event.get("response_key") or event.get("response_id"):
+                            old = hashlib.sha256((sid + ":" + str(event["id"])).encode()).hexdigest()[:32]
+                            if old != identity and state["events"].get(old) == row:
+                                del state["events"][old]
+                                changed = True
                         if (identity not in state["events"] or newer) and state["events"].get(identity) != row:
                             state["events"][identity] = row
                             changed = True
@@ -23176,7 +23791,6 @@ def _remember_antigravity_quota_usage(file_cache, now=None, *, scan_cache=None):
                         state["sources"][source] = {"sig": signature, "updated": rank[0], "mtime": rank[1]}
                         changed = True
                 if changed:
-                    cutoff = now - (_QUOTA_CYCLE_HISTORY + 1) * 7 * 86400
                     state["events"] = {key: row for key, row in state["events"].items()
                                        if isinstance(row, list) and len(row) == 6
                                        and isinstance(row[0], int) and row[0] >= cutoff}
@@ -23188,17 +23802,22 @@ def _remember_antigravity_quota_usage(file_cache, now=None, *, scan_cache=None):
                     finally:
                         if os.path.exists(temporary):
                             os.unlink(temporary)
-                if sources:
-                    stamp = _antigravity_retention_stamp(path, sources)
-                    if stamp and stamp != scan_cache.get("_antigravity_retention_stamp"):
-                        scan_cache["_antigravity_retention_stamp"] = stamp
-                        scan_cache["_dirty"] = True
+                stamp = _antigravity_retention_stamp(path, sources) if sources else None
+                if sources and stamp and stamp != scan_cache.get("_antigravity_retention_stamp"):
+                    scan_cache["_antigravity_retention_stamp"] = stamp
+                    scan_cache["_dirty"] = True
+                if out_meta is not None:
+                    out_meta["stamp"] = stamp
+                    if state.get("legacy_sources"):
+                        out_meta["legacy_sources"] = list(state["legacy_sources"])
             finally:
                 try:
                     _unlock_file(fd)
                 finally:
                     os.close(fd)
     except OSError:
+        if out_meta is not None:
+            out_meta["failed"] = True
         pass
     return state["events"]
 
@@ -23410,6 +24029,49 @@ def _quota_day_hour_bounds(day_key, start, end):
     return lo_hour, max(hi_hour, lo_hour + 1)
 
 
+def _quota_usage_window(start, end):
+    """Intersect an absolute quota window with local ledger dates across travel.
+
+    A date can be skipped or occur in two zones. Split at the zone changes,
+    then use the request timestamps for any date cut by a window boundary.
+    Hour bounds are only a fallback when archived requests are unavailable.
+    """
+    past = (_LEDGER_CACHE["data"] or {}).get("_usage_calendar", {}).get("past")
+    if not past or start > past[-1][0] + 2 * 86400:
+        return None
+    # Only intervals near this window can share one of its calendar dates.
+    low, high = start - 2 * 86400, end + 2 * 86400
+    segments = {}
+    for through, name, offset in [*past, (high, None, None)]:
+        upper = min(high, int(through) + 1)
+        if upper <= low:
+            continue
+        zone = _usage_zone(name, offset) if name else None
+        cursor = datetime.fromtimestamp(low, zone).date()
+        last = datetime.fromtimestamp(upper - 1, zone).date()
+        while cursor <= last:
+            midnight = datetime.combine(cursor, datetime.min.time(), tzinfo=zone)
+            lo = max(low, int(midnight.timestamp()))
+            hi = min(upper, int((midnight + timedelta(days=1)).timestamp()))
+            if lo < hi:
+                segments.setdefault(cursor.isoformat(), []).append((lo, hi, zone))
+            cursor += timedelta(days=1)
+        low = upper
+        if low >= high:
+            break
+    interior, boundary = set(), {}
+    for day, spans in segments.items():
+        if all(start <= lo and hi <= end for lo, hi, _ in spans):
+            interior.add(day)
+            continue
+        hours = [(datetime.fromtimestamp(max(start, lo), z).hour,
+                  datetime.fromtimestamp(min(end, hi) - 1, z).hour + 1)
+                 for lo, hi, z in spans if lo < end and start < hi]
+        if hours:
+            boundary[day] = (min(a for a, _ in hours), max(b for _, b in hours))
+    return interior, boundary
+
+
 def _quota_claude_events(cache=None, days=None):
     """去重后的 Claude 事件 → [(epoch, 本地日, tokens, cost)]。去重同 scan_claude。"""
     if cache is None:
@@ -23431,8 +24093,7 @@ def _quota_claude_events(cache=None, days=None):
         dt = parse_ts(event.get("timestamp", ""))
         if dt is None:
             continue
-        dt = dt.astimezone()
-        day = dt.date().isoformat()
+        day = _usage_local_time(dt.timestamp()).date().isoformat()
         if days is not None and day not in days:
             continue
         events.append((int(dt.timestamp()), day,
@@ -23541,7 +24202,8 @@ def _quota_window_tokens(devices, tool, key, start, end, self_events, window_day
     Missing, legacy, or differently priced events fall back to day cost weighted
     by selected tokens; peers and Grok use that same explicitly estimated path.
     """
-    interior, boundary = window_days if window_days is not None else _quota_window_days(start, end)
+    ordinary = window_days if window_days is not None else _quota_window_days(start, end)
+    local = _quota_usage_window(start, end) if tool in ("claude", "codex") else None
     if isinstance(self_events, dict):
         by_day = self_events
     else:
@@ -23555,6 +24217,9 @@ def _quota_window_tokens(devices, tool, key, start, end, self_events, window_day
     cost_known = True
     for name, tools, _snapshot, daily in devices:
         own = name == _QUOTA_SELF_DEVICE and self_events is not None
+        # A complete retained day keeps its local calendar even without event files.
+        use_calendar = name == _QUOTA_SELF_DEVICE and local is not None
+        interior, boundary = local if use_calendar else ordinary
         total = sum(int((daily.get(day) or {}).get(key, 0)) for day in interior)
         for day in interior:
             if int((daily.get(day) or {}).get(key, 0)) <= 0:
@@ -23565,7 +24230,7 @@ def _quota_window_tokens(devices, tool, key, start, end, self_events, window_day
             else:
                 cost += day_cost
         for day in boundary:
-            bounds = _quota_day_hour_bounds(day, start, end)
+            bounds = boundary[day] if use_calendar else _quota_day_hour_bounds(day, start, end)
             if bounds is None:
                 continue
             day_total = int((daily.get(day) or {}).get(key, 0))
@@ -23732,7 +24397,16 @@ def _record_quota_anchor(anchors, tool, reset, used, now, confirmed_reset=False,
         (latest_previous and
          latest_previous.get("max_used", 0) >= _QUOTA_CYCLE_MIN_USED_PCT)
     )
-    for row in rows:
+    candidates = sorted(rows, key=lambda r: abs(r["reset"] - reset)) if tool == "codex" else rows
+    for row in candidates:
+        # Distinguish a fresh full week from countdown jitter, even after a short draw.
+        if (tool == "codex" and window == "week" and used == 0
+                and 2 < reset - row["reset"] <= _QUOTA_ANCHOR_JITTER
+                and row.get("max_used", 0) >= _QUOTA_CYCLE_MIN_USED_PCT
+                and row.get("last_seen", 0) < now
+                and abs(now + _QUOTA_WEEK_HOURS * 3600 - reset) <= _QUOTA_ANCHOR_JITTER):
+            confirmed_reset = True
+            continue
         if (row.get("window", "week") == window and
                 abs(int(row.get("reset", 0)) - reset) <= _QUOTA_ANCHOR_JITTER):
             changed = (
@@ -23816,6 +24490,25 @@ def _antigravity_cycle_rows(rows, active_reset, now):
     return result
 
 
+def _codex_idle_drift(rows, start, stop):
+    """满额空闲时，Codex 的七天倒计时会随每次查询一起后移。"""
+    week = _QUOTA_WEEK_HOURS * 3600
+    trail = sorted((r for r in rows if r.get("window", "week") == "week"
+                    and start + week <= r["reset"] <= stop + week), key=lambda r: r["reset"])
+    # Never join two isolated resets. Only the first and final anchors may
+    # be confirmed, and each intermediate deadline must track wall time.
+    if (len(trail) < 4 or trail[0]["reset"] != start + week or trail[-1]["reset"] != stop + week
+            or any(r.get("max_used") != 0 or r.get("confirmed_reset") for r in trail[1:-1])
+            or any(abs(r.get("first_seen", 0) + week - r["reset"]) > _QUOTA_ANCHOR_JITTER
+                   for r in trail[:-1])):
+        return False
+    gap = max(b["reset"] - a["reset"] for a, b in zip(trail, trail[1:]))
+    last_delay = trail[-1].get("first_seen", 0) - stop
+    if trail[0].get("max_used") == 0 and gap <= 20 * 60:
+        return abs(last_delay) <= _QUOTA_ANCHOR_JITTER
+    return False
+
+
 def _quota_anchor_cycles(anchors, tool, limit, now, *, active_reset=None):
     """→ [(start, end, max_used, 是否进行中, window)]，最新的排最前。
 
@@ -23894,7 +24587,15 @@ def _reconcile_quota_anchor_peaks(anchors, boundaries, now):
                     or type(remaining) not in (int, float) or not math.isfinite(remaining)
                     or not 0 <= remaining <= 100):
                 continue
-            samples.append((timestamp, 100 - remaining))
+            deadline = 0
+            if tool == "codex":
+                read_at = point.get("codexReadingAt")
+                if type(read_at) in (int, float) and math.isfinite(read_at) and read_at > 0:
+                    timestamp = read_at
+                deadline = point.get("codexWeekResetAt") or 0
+                if type(deadline) not in (int, float) or not math.isfinite(deadline):
+                    continue
+            samples.append((timestamp, 100 - remaining, deadline))
         if not samples:
             continue
         samples.sort()
@@ -23904,9 +24605,8 @@ def _reconcile_quota_anchor_peaks(anchors, boundaries, now):
                 continue
             reset = start + span
             # peer 提供边界可避免跨周期归错；只补本机已有的锚点，不把 peer 的账回写。
-            own = next((row for row in anchors.get(tool, [])
-                        if abs(int(row["reset"]) - reset) <= _QUOTA_ANCHOR_JITTER), None)
-            if own is None:
+            own = min(anchors[tool], key=lambda r: abs(r["reset"] - reset))
+            if abs(own["reset"] - reset) > _QUOTA_ANCHOR_JITTER:
                 continue
             # A calculated start can precede the first reading of a re-anchored window.
             # Untagged minute samples before the first observation may belong to the old reset.
@@ -23918,16 +24618,46 @@ def _reconcile_quota_anchor_peaks(anchors, boundaries, now):
             hi = bisect_left(samples, (min(end, now + 1),), lo)
             if lo == hi:
                 continue
-            peak = max(used for _timestamp, used in samples[lo:hi])
+            matched = [(ts, used) for ts, used, deadline in samples[lo:hi]
+                       if not deadline or (abs(deadline - reset) <= _QUOTA_ANCHOR_JITTER
+                           and not any(abs(r["reset"] - deadline) < abs(reset - deadline)
+                                       for r in boundaries[tool]))]
+            if not matched:
+                continue
+            peak = max(used for _, used in matched)
             if peak > own.get("max_used", 0):
                 own["max_used"] = peak
-                own["last_seen"] = max(own.get("last_seen", 0), samples[hi - 1][0])
+                own["last_seen"] = max(own.get("last_seen", 0), matched[-1][0])
+                dirty = True
+    return dirty
+
+
+def _reconcile_codex_log_peaks(anchors, boundaries, now, log_peaks):
+    # Persist only local observations. Peer boundaries can shorten a cycle
+    # but must never turn into local anchors or receive another week's peak.
+    if not log_peaks or not anchors.get("codex"):
+        return False
+    local = {row["reset"]: row for row in anchors["codex"]}
+    dirty = False
+    for start, end, _, _, window in _quota_anchor_cycles(
+            boundaries, "codex", _QUOTA_CYCLE_HISTORY, now):
+        reset = start + _QUOTA_WEEK_HOURS * 3600
+        own = local.get(reset)
+        if window != "week" or own is None:
+            continue
+        for ts, value, deadline in log_peaks:
+            if (start <= ts < min(end, now + 1) and value > own.get("max_used", 0)
+                    and abs(deadline - reset) <= _QUOTA_ANCHOR_JITTER
+                    and not any(abs(row["reset"] - deadline) <= abs(reset - deadline)
+                                for row in boundaries["codex"] if row["reset"] != reset)):
+                own["max_used"] = value
+                own["last_seen"] = max(own.get("last_seen", 0), ts)
                 dirty = True
     return dirty
 
 
 @_with_quota_anchor_lock
-def _quota_cycle_specs(payload, devices, peer_anchors, now):
+def _quota_cycle_specs(payload, devices, peer_anchors, now, log_peaks=()):
     """→ (能切出周期的工具, 一条锚点都没有的工具, 锚点表)，顺便把这次读到的锚点落盘。
 
     额度是账号级的:本机读不到就用同步过来的(Grok 只在 Air 上登录就属于这种),
@@ -23949,6 +24679,7 @@ def _quota_cycle_specs(payload, devices, peer_anchors, now):
     for incoming in peer_anchors:
         _merge_quota_anchors(boundaries, incoming)
     dirty |= _reconcile_quota_anchor_peaks(anchors, boundaries, now)
+    dirty |= _reconcile_codex_log_peaks(anchors, boundaries, now, log_peaks)
     if dirty:
         _save_quota_anchors(anchors)
     for incoming in peer_anchors:
@@ -24000,7 +24731,8 @@ def build_quota_detail():
     payload, cache = _quota_detail_inputs()
     now = int(datetime.now().timestamp())
     devices, peer_anchors = _quota_device_ledgers()
-    charted, missing, anchors = _quota_cycle_specs(payload, devices, peer_anchors, now)
+    log_peaks = _codex_log_peaks(cache)
+    charted, missing, anchors = _quota_cycle_specs(payload, devices, peer_anchors, now, log_peaks)
 
     planned = []
     boundary_days = {}
@@ -24010,7 +24742,8 @@ def build_quota_detail():
                 anchors, tool, _QUOTA_CYCLE_HISTORY, now):
             days = _quota_window_days(start, end)
             planned.append((tool, start, end, used, current, window, days))
-            boundary_days.setdefault(tool, set()).update(days[1])
+            local = _quota_usage_window(start, end) if tool in ("claude", "codex") else None
+            boundary_days.setdefault(tool, set()).update((local or days)[1])
             if tool == "codex":
                 codex_spans.append((start, end))
 
@@ -24033,6 +24766,15 @@ def build_quota_detail():
             devices, tool, keys[tool], start, end, by_day, window_days=days)
         if current:
             used = _quota_current_used(payload, devices, tool, end, window, now)
+        elif tool == "codex" and window == "week":
+            # Join only after checking all device totals. A real short draw
+            # remains visible even if usage rounded down to zero percent.
+            if (used == 0 and tokens == 0 and cycles and cycles[-1]["tool"] == tool
+                    and cycles[-1]["start"] == end and cycles[-1]["window"] == window
+                    and not any(start <= ts < end for ts, _, _ in log_peaks)
+                    and _codex_idle_drift(anchors[tool], start, end)):
+                cycles[-1]["start"] = start
+                continue
         cycles.append({
             "tool": tool,
             "window": window,
@@ -24070,11 +24812,53 @@ def quota_detail():
 
 
 def build_dashboard(period="all"):
-    cache = _load_dashboard_cache()
-    codex_days = _codex_accounted_day_pools(cache, _period_cutoff(period))
-    result = build_daily_costs(period, refresh=False, _cache=cache, _codex_days=codex_days)
-    result["wrapped"] = build_wrapped(period, refresh=False, _cache=cache, _codex_days=codex_days)
+    cutoff = _period_cutoff(period)
+    cache = _load_dashboard_cache(local_only=isinstance(cutoff, _DayWindow))
+    years = set()
+    codex_days = _codex_accounted_day_pools(cache, cutoff, _years=years)
+    result = build_daily_costs(period, refresh=False, _cache=cache, _codex_days=codex_days, _years=years)
+    result["wrapped"] = build_wrapped(period, refresh=False, _cache=cache, _codex_days=codex_days,
+                                      _year_usage=result)
+    for row in result["daily"]:
+        if row["tokens"] > 0:
+            years.add(row["date"][:4])
+    result["wrapped_years"] = sorted((int(y) for y in years), reverse=True)
+    if isinstance(cutoff, _DayWindow):
+        result["story"] = _wrapped_story_context(int(period), cache)
     return result
+
+
+def _wrapped_story_context(year, cache, today=None):
+    """What the year-end story needs beyond the selected year's own rows.
+
+    `previous_year` holds last year's totals twice: for the whole year, and through the same
+    local month and day as today, so a year in progress is compared with the same stretch of
+    last year. Nothing here is a growth figure; the app decides whether a comparison is fair.
+    """
+    today = today or date.today()
+    if not 2 <= year <= 9999:
+        return {"today": today.isoformat()}
+    rows = [(row["date"], row["tokens"])
+            for row in build_daily_costs(f"{year - 1:04d}", refresh=False, _cache=cache)["daily"]
+            if row["tokens"] > 0]
+    try:
+        through = today.replace(year=year - 1)
+    except ValueError:  # 29 February has no counterpart in a common year.
+        through = today.replace(year=year - 1, day=28)
+    cutoff = through.isoformat()
+    to_date = [tokens for day, tokens in rows if day <= cutoff]
+    return {
+        "today": today.isoformat(),
+        "previous_year": {
+            "year": year - 1,
+            "tokens": sum(tokens for _, tokens in rows),
+            "active_days": len(rows),
+            "tokens_to_date": sum(to_date),
+            "active_days_to_date": len(to_date),
+            "through": cutoff,
+            "first_day": rows[0][0] if rows else "",
+        },
+    }
 
 
 def dashboard():
@@ -24093,12 +24877,12 @@ def dashboard():
 # session 取值：
 #   "entry" —— 一个缓存条目就是一次会话，按条目计数；
 #   "sid"   —— 条目上的 sid 才是会话标识，跨条目去重（一次会话写多个文件）。
-# tokens 用哪个函数数：多数工具用 token_total，Muse Code 的推理并进输出，
+# tokens 用哪个函数数：多数工具用 token_total，Codex 和 Muse Code 的推理并进输出，
 # 口径不同，所以按工具指定，避免统一成一个"差不多"的算法。
 _PROJECT_SOURCES = (
     # tool_key,      显示名,            记成本, session, token 计数
     ("claude",       "Claude",          True,  "entry", "token_total"),
-    ("codex",        "Codex",           True,  "entry", "token_total"),
+    ("codex",        "Codex",           True,  "entry", "_codex_project_tokens"),
     ("pi",           "Pi",              True,  "entry", "token_total"),
     ("prime_agent",  "Prime Agent",     True,  "entry", "token_total"),
     # Kimi 的 wire 不持久化真实成本，卡片也刻意不显示，这里同样不记。
@@ -24128,6 +24912,11 @@ _PROJECT_RECORD_SOURCES = (
     ("codebuddy",        "CodeBuddy",        "_iter_workbuddy_records",        None),
     ("deepseek_harness", "DeepSeek Harness", "_iter_deepseek_harness_records", "deepseek-v4-pro"),
 )
+
+
+def _codex_project_tokens(usage):
+    # Whole days store cached input in "in", model rows split it into "cr".
+    return usage.get("in", 0) + usage.get("cr", 0) + usage.get("out", 0)
 
 
 def _project_contribution(tool, label, path, day, tokens, cost, models, session,
@@ -24253,6 +25042,22 @@ def _project_contributions(cache, *, locations_only=False):
                     "grok", "Grok Build", proj_path, day_key,
                     usage.get("tokens", 0), usage.get("cost", 0), models,
                     sessions[0] if len(sessions) == 1 else tuple(sessions))
+
+
+def _year_projects(cache, cutoff):
+    """Count only known per-project usage. Never infer tokens from a ledger name."""
+    names, totals, cny = {}, {}, {}
+    for hit in _project_contributions(cache):
+        day = hit["day"]
+        name = os.path.basename(hit["path"].rstrip("/"))
+        if not day or day < cutoff or not name or name == "?":
+            continue
+        names.setdefault(day, set()).add(name)
+        project = totals.setdefault(name, [0, 0.0])
+        project[0] += hit["tokens"]
+        project[1] += hit["cost"]
+        cny[name] = cny.get(name, 0.0) + hit["cost_cny"]
+    return names, totals, cny
 
 
 def _project_day_names(cache):

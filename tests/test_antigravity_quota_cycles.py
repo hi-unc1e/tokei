@@ -293,6 +293,65 @@ class AntigravityQuotaCycleTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(next(iter(rows.values()))[2], 100)
 
+    def test_deleted_v1_rows_with_identical_counters_stay_separate_until_identified(self):
+        import hashlib
+        path = Path(USAGE._ANTIGRAVITY_QUOTA_USAGE_FILE)
+        event = dict(self.event("one"), response_id="shared")
+        row = [self.now - 60, event["model"], 100, 20, 50, 5]
+        keys = [hashlib.sha256((sid + ":one").encode()).hexdigest()[:32]
+                for sid in ("ag-session", "temporarily-missing")]
+        path.write_text(json.dumps({"version": 1, "sources": {}, "events": dict.fromkeys(keys, row)}))
+        cache = self.cache([event])["gemini"]
+        retained = USAGE._remember_antigravity_quota_usage(cache, self.now)
+        self.assertEqual(len(retained), 2)
+        cache["back.db"] = dict(next(iter(cache.values())), sid="temporarily-missing")
+        self.assertEqual(len(USAGE._remember_antigravity_quota_usage(cache, self.now)), 1)
+
+    def test_newer_history_format_is_not_overwritten(self):
+        path = Path(USAGE._ANTIGRAVITY_QUOTA_USAGE_FILE)
+        original = json.dumps({"version": 99, "events": {}, "sources": {}})
+        path.write_text(original)
+        meta = {}
+        USAGE._remember_antigravity_quota_usage(self.cache([self.event("one")])["gemini"],
+                                                self.now, out_meta=meta)
+        self.assertTrue(meta["failed"])
+        self.assertEqual(path.read_text(), original)
+
+    def test_cycle_preview_from_old_scan_does_not_prevent_response_id_upgrade(self):
+        cache = self.cache([self.event("one")])
+        files = cache["gemini"]
+        files["copy.db"] = dict(next(iter(files.values())), sid="copy")
+        earlier = USAGE._remember_antigravity_quota_usage(files, self.now, scan_cache=cache)
+        self.assertEqual(len(earlier), 2)
+        for entry in files.values():
+            entry.update(response_id_checked=True, events=[dict(self.event("one"), response_id="shared")])
+        updated = USAGE._remember_antigravity_quota_usage(files, self.now, scan_cache=cache)
+        self.assertEqual(len(updated), 1)
+
+    def test_forked_sessions_with_same_response_id_count_once_in_cycles(self):
+        shared_parent = dict(self.event("parent.db:0:0", 200), response_id="resp-shared")
+        shared_child = dict(self.event("child.db:0:0", 200), response_id="resp-shared")
+        child_only = dict(self.event("child.db:1:0", 300), response_id="resp-child")
+        no_id_parent = self.event("parent.db:2:0", 50)
+        no_id_child = self.event("child.db:2:0", 60)
+        cache = {
+            "gemini": {
+                "/synthetic/conversations/parent.db": {
+                    "sid": "parent", "rank": 3, "v": USAGE._GEMINI_PARSE_VERSION,
+                    "sig": "p", "updated": "2027-01-15", "mtime": 1,
+                    "events": [shared_parent, no_id_parent],
+                },
+                "/synthetic/conversations/child.db": {
+                    "sid": "child", "rank": 3, "v": USAGE._GEMINI_PARSE_VERSION,
+                    "sig": "c", "updated": "2027-01-15", "mtime": 2,
+                    "events": [shared_child, child_only, no_id_child],
+                },
+            }
+        }
+        cycle = self.cycles(self.payload(), cache)["antigravity-gemini-weekly"]
+        # Input: 200 (shared once) + 300 + 50 + 60 = 610; Output+Thoughts: 4 * 25 = 100 -> 710.
+        self.assertEqual(cycle["tokens"], 710)
+
 
 if __name__ == "__main__":
     unittest.main()
