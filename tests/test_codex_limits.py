@@ -79,6 +79,60 @@ class CodexQuotaValuesTests(unittest.TestCase):
         self.assertEqual(current["pw"], 6)
         self.assertFalse(current["pw_stale"])
 
+    def test_monthly_only_workspace_limit_is_remaining_and_never_a_weekly_or_5h_reading(self):
+        now, reset = 1_800_000_000, 1_801_000_000
+        for unit in ("credit", "usd", None):
+            details = {"limit": "5000", "used": "650", "remaining_percent": 87, "reset_at": reset}
+            if unit:
+                details["unit"] = unit
+            limits = USAGE._codex_live_to_limits({"plan_type": "enterprise", "rate_limit": None,
+                "spend_control": {"individual_limit": details, "reached": False}})
+            self.assertTrue(USAGE._codex_limits_have_active_window(limits, now))
+            self.assertNotIn("5000", json.dumps(limits))
+            self.assertNotIn("650", json.dumps(limits))
+            self.assertEqual(USAGE._codex_week_slot(limits), (None, None))
+            values = USAGE._codex_quota_values(limits, now, updated=now)
+            self.assertIsNone(values["p5"])
+            self.assertIsNone(values["pw"])
+            self.assertEqual(values["monthly_quota"],
+                             {"remaining": 87, "reset": reset, "below_one": False, "stale": False})
+            synced = USAGE._sync_safe_usage_payload({"codex": values})["codex"]
+            self.assertNotIn("monthly_quota", synced)
+            self.assertIn("monthly_quota", values)
+            for at, read in ((reset, reset - 10), (now, now - 3 * 86400)):
+                old = USAGE._codex_quota_values(limits, at, consumed={"p5": 0, "pw": 0}, updated=read)
+                self.assertTrue(old["monthly_quota"]["stale"])
+                self.assertEqual(old["monthly_quota"]["remaining"], 87)
+
+    def test_monthly_log_snapshot_alongside_two_independent_limits(self):
+        data = {"limit_id": "codex", "plan_type": "enterprise",
+                "primary": {"window_minutes": 300, "used_percent": 20, "resets_at": 1000},
+                "secondary": {"window_minutes": 10080, "used_percent": 23, "resets_at": 2000},
+                "individual_limit": {"unit": "usd", "limit": "500", "used": "499.99",
+                                     "remaining_percent": 0, "resets_at": 3000},
+                "spend_control_reached": False}
+        usage = USAGE._codex_quota_values(data, now_epoch=100)
+        self.assertEqual((usage["p5"], usage["pw"]), (20, 23))
+        self.assertEqual(usage["monthly_quota"],
+                         {"remaining": 0, "below_one": True, "reset": 3000, "stale": False})
+        data["spend_control_reached"] = True
+        self.assertFalse(USAGE._codex_quota_values(data, 100)["monthly_quota"]["below_one"])
+        for days in (28, 29, 30, 31):
+            monthly = {"window_minutes": days * 1440, "used_percent": 13, "resets_at": 3000}
+            for name in ("primary", "secondary"):
+                result = USAGE._codex_quota_values({name: monthly}, now_epoch=100)
+                self.assertEqual(result["monthly_quota"]["remaining"], 87)
+                self.assertIsNone(result["p5"])
+                self.assertIsNone(result["pw"])
+
+    def test_skip_unlimited_missing_and_malformed_workspace_limits(self):
+        for patch in ({"unit": "other"}, {"limit": "unlimited"}, {"remaining_percent": -1},
+                      {"remaining_percent": 101}, {"remaining_percent": False}, {"remaining_percent": None},
+                      {"reset_at": "bad"}, {"reset_at": -1}):
+            item = {"remaining_percent": 87, "unit": "credit", "reset_at": 1800000000, **patch}
+            self.assertIsNone(USAGE._codex_live_to_limits({"spend_control": {"individual_limit": item}}))
+        self.assertIsNone(USAGE._codex_live_to_limits({"plan_type": "enterprise"}))
+
     def test_legacy_primary_5h_secondary_week(self):
         limits = {
             "primary": {"used_percent": 25.0, "window_minutes": 300, "resets_at": 200},
@@ -158,7 +212,7 @@ class CodexQuotaValuesTests(unittest.TestCase):
             response = _Response(payload, url="https://example.com/usage")
             with mock.patch.object(USAGE, "CODEX_AUTH", str(auth_path)), \
                     mock.patch.object(USAGE, "CODEX_QUOTA_CACHE", str(cache_path)), \
-                    mock.patch("urllib.request.urlopen", return_value=response):
+                    mock.patch("urllib.request.OpenerDirector.open", return_value=response):
                 self.assertIsNone(USAGE.fetch_codex_live_limits())
 
     def test_live_quota_uses_initial_request_only_credentials(self):
@@ -183,7 +237,7 @@ class CodexQuotaValuesTests(unittest.TestCase):
             opener = mock.Mock(return_value=_Response(payload))
             with mock.patch.object(USAGE, "CODEX_AUTH", str(auth_path)), \
                     mock.patch.object(USAGE, "CODEX_QUOTA_CACHE", str(cache_path)), \
-                    mock.patch("urllib.request.urlopen", opener):
+                    mock.patch("urllib.request.OpenerDirector.open", opener):
                 limits, _, _ = USAGE.fetch_codex_live_limits()
 
         request = opener.call_args.args[0]
@@ -223,7 +277,7 @@ class CodexQuotaValuesTests(unittest.TestCase):
             }))
             with mock.patch.object(USAGE, "CODEX_AUTH", str(auth_path)), \
                     mock.patch.object(USAGE, "CODEX_QUOTA_CACHE", str(cache_path)), \
-                    mock.patch("urllib.request.urlopen") as opener:
+                    mock.patch("urllib.request.OpenerDirector.open") as opener:
                 cached_limits, plan, fetched_at = USAGE.fetch_codex_live_limits()
 
         opener.assert_not_called()
@@ -287,7 +341,7 @@ class CodexQuotaValuesTests(unittest.TestCase):
             }))
             with mock.patch.object(USAGE, "CODEX_AUTH", str(auth_path)), \
                     mock.patch.object(USAGE, "CODEX_QUOTA_CACHE", str(cache_path)), \
-                    mock.patch("urllib.request.urlopen", side_effect=OSError("offline")):
+                    mock.patch("urllib.request.OpenerDirector.open", side_effect=OSError("offline")):
                 self.assertIsNone(USAGE.fetch_codex_live_limits())
 
     def test_newer_local_snapshot_wins_over_stale_official_cache(self):
@@ -332,7 +386,7 @@ class CodexQuotaValuesTests(unittest.TestCase):
             }))
             with mock.patch.object(USAGE, "CODEX_AUTH", str(auth_path)), \
                     mock.patch.object(USAGE, "CODEX_QUOTA_CACHE", str(cache_path)), \
-                    mock.patch("urllib.request.urlopen") as opener:
+                    mock.patch("urllib.request.OpenerDirector.open") as opener:
                 cached_limits, plan, fetched_at = USAGE.fetch_codex_live_limits()
 
         opener.assert_not_called()
@@ -415,7 +469,7 @@ class CodexQuotaValuesTests(unittest.TestCase):
             opener = mock.Mock(return_value=_Response(fresh_payload))
             with mock.patch.object(USAGE, "CODEX_AUTH", str(auth_path)), \
                     mock.patch.object(USAGE, "CODEX_QUOTA_CACHE", str(cache_path)), \
-                    mock.patch("urllib.request.urlopen", opener):
+                    mock.patch("urllib.request.OpenerDirector.open", opener):
                 limits, plan, fetched_at = USAGE.fetch_codex_live_limits()
 
         opener.assert_called_once()
@@ -468,7 +522,7 @@ class CodexQuotaValuesTests(unittest.TestCase):
             opener = mock.Mock(return_value=_Response(fresh_payload))
             with mock.patch.object(USAGE, "CODEX_AUTH", str(auth_path)), \
                     mock.patch.object(USAGE, "CODEX_QUOTA_CACHE", str(cache_path)), \
-                    mock.patch("urllib.request.urlopen", opener):
+                    mock.patch("urllib.request.OpenerDirector.open", opener):
                 limits, plan, fetched_at = USAGE.fetch_codex_live_limits()
 
         opener.assert_called_once()
@@ -749,7 +803,7 @@ class CodexCustomProviderTests(unittest.TestCase):
             "plan": "pro",
         }))
         opener = mock.Mock(side_effect=AssertionError("should not call API"))
-        with mock.patch("urllib.request.urlopen", opener):
+        with mock.patch("urllib.request.OpenerDirector.open", opener):
             self.assertIsNone(USAGE.fetch_codex_live_limits())
         self.assertFalse(self.quota_cache_path.exists())
 
@@ -766,7 +820,7 @@ class CodexCustomProviderTests(unittest.TestCase):
             "cards": {"count": 1, "expires": [now + 86400], "updated": now - 60},
         }))
         opener = mock.Mock(side_effect=AssertionError("should not call API"))
-        with mock.patch("urllib.request.urlopen", opener):
+        with mock.patch("urllib.request.OpenerDirector.open", opener):
             cards = USAGE.fetch_codex_reset_cards(now_epoch=now)
         self.assertEqual(cards["count"], 1)
         self.assertEqual(cards["expires"], [now + 86400])

@@ -192,24 +192,26 @@ struct PanelView: View {
     @State private var miniMaxModelsOpen = false
     @State private var openClawModelsOpen = false
     @State private var expandedModels: Set<String> = []
+    @State private var showAllAntigravityAccounts = false
+    @State private var expandedAntigravityAccounts: Set<String> = []
+    @State private var revealedAntigravityAccounts: Set<String> = []
     /// 离屏截图指定的起始页面，平时为卡片页。
     static var initialMode: PanelMode = .cards
     /// 离屏截图（--expand-models）时把按模型列表全部展开，方便检查明细行。
     static var expandModelsForShot = false
     @State private var mode: PanelMode
     @StateObject private var projectTrail = ProjectTrailStore()
-    enum PanelMode: String { case cards, quotaHistory, dashboard, projects, settings, wrappedStory }
-    @StateObject private var wrappedStory = WrappedStoryModel(year: WrappedStory.year())
-    @State private var storyOrigin: PanelMode = .cards
-    /// The year the story opens on for this visit.
-    @State private var storyYear = WrappedStory.year()
-    /// The year whose receipt banner was dismissed from the main page.
-    @AppStorage(WrappedStoryBanner.dismissedYearKey) private var storyBannerDismissedYear = 0
+    enum PanelMode: String { case cards, quotaHistory, dashboard, projects, settings }
+    private let onOpenReview: ((Int) -> Void)?
+    @AppStorage(WrappedStory.dismissedYearKey) private var storyBannerDismissedYear = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(store: Store, layout: PanelLayoutContext = PanelLayoutContext(), scrollable: Bool = true,
          measuring range: RangeKey? = nil, mode: PanelMode? = nil,
          gridMeasurementCeiling: CGFloat? = nil, cardPrefixProbe: CardGridPrefixProbe? = nil,
-         settingsColumn: SettingsColumn? = nil) {
+         settingsColumn: SettingsColumn? = nil, initialRange: RangeKey = .today,
+         onOpenReview: ((Int) -> Void)? = nil) {
+        self.onOpenReview = onOpenReview
         self.store = store
         self.layout = layout
         self.scrollable = scrollable
@@ -217,7 +219,7 @@ struct PanelView: View {
         self.cardPrefixProbe = range == nil ? nil : cardPrefixProbe
         self.gridMeasurementCeiling = range == nil ? nil : gridMeasurementCeiling
         measuringSettingsColumn = range == nil ? nil : settingsColumn
-        _sel = State(initialValue: range ?? .today)
+        _sel = State(initialValue: range ?? initialRange)
         _mode = State(initialValue: mode ?? Self.initialMode)
     }
 
@@ -259,6 +261,7 @@ struct PanelView: View {
     @AppStorage("showDoubaoWork") private var showDoubaoWork = true
     @AppStorage("showQoderIde") private var showQoder = true
     @AppStorage("showQoderWork") private var showQoderWork = true
+    private var sessionNames = LocalSessionCardNames()
     @AppStorage("showQoderCli") private var showQoderCli = true
     @AppStorage("showQoderCliCN") private var showQoderCliCN = true
     @AppStorage("showHermes") private var showHermes = true
@@ -285,10 +288,12 @@ struct PanelView: View {
     @AppStorage("showMiniMax") private var showMiniMax = true
     /// 默认关闭：Grok 额度只读本地日志；开启后才用登录凭据请求实时账单接口。
     @AppStorage("grokLiveQuotaEnabled") private var grokLiveQuotaEnabled = false
-    /// 默认关闭：显式授权后复用 Grok Bot 或 Cursor 登录态查询官方额度。
+    /// 默认关闭，显式授权后复用 Grok Bot 登录态查询官方额度。
     @AppStorage("grokBotQuotaEnabled") private var grokBotQuotaEnabled = false
     /// 默认关闭：开启后仅查询千问办公桌面端暴露在本机回环地址上的额度接口。
     @AppStorage("qwenWorkQuotaEnabled") private var qwenWorkQuotaEnabled = false
+    @AppStorage(AntigravityRecoveryNotifier.historyKey) private var antigravityHistoryOn = false
+    @AppStorage(AntigravityRecoveryNotifier.enabledKey) private var antigravityRecoveryNotifOn = false
     @AppStorage("doubaoWorkQuotaEnabled") private var doubaoWorkQuotaEnabled = false
     @AppStorage("openCodeGoQuotaEnabled") private var openCodeGoQuotaEnabled = false
     /// 默认关闭：仅在 Desktop 缓存不可用时复用 Claude Code CLI 登录态查询官方额度。
@@ -375,14 +380,52 @@ struct PanelView: View {
         case .settings, .quotaHistory: return settingsPanelWidth
         case .cards: return panelWidth
         case .dashboard, .projects: return max(panelWidth, 420)
-        case .wrappedStory: return max(panelWidth, WrappedStoryView.pageWidth)
         }
     }
 
+    /// Use the already loaded dashboard counters. January's current-year
+    /// counter belongs to the new year, so consult dated history instead.
+    private var storyReminder: Int? {
+        let now = Date()
+        guard let year = WrappedStory.reminderYear(dismissedYear: storyBannerDismissedYear, on: now),
+              let usage = store.usage else { return nil }
+        if Calendar(identifier: .gregorian).component(.year, from: now) == year {
+            return DashboardView.usageTotalTokens(usage, .year) > 0 ? year : nil
+        }
+        if store.localUsage?.annualPrice?.year == year ||
+            DashboardRepository.shared.payload(for: .all)?.wrappedYears.contains(year) == true { return year }
+        guard store.syncEnabled && store.showAllDevices else { return nil }
+        let prefix = "\(year)-"
+        return store.peers.contains { peer in
+            peer.dashboard?.daily.contains { $0.tokens > 0 && $0.date.hasPrefix(prefix) } == true
+        } ? year : nil
+    }
+
+    private func reminderEstimate(_ year: Int) -> AnnualEstimate? {
+        guard let usage = store.usage else { return nil }
+        if !WrappedStory.isClosed(year: year) {
+            let range = RangeBoundary(start: "\(year)-01-01", end: "\(year + 1)-01-01")
+            let merged = store.syncEnabled && store.showAllDevices && store.allDevicesUsage != nil &&
+                store.peers.contains { $0.rangeBounds[RangeKey.year.rawValue] == range }
+            return AnnualReviewProjection.estimate(from: usage, year: year, merged: merged)
+        }
+        // January's live counters have already reset. Never borrow them for
+        // December, or trigger a new dashboard scan to decorate a reminder.
+        let local = DashboardRepository.shared.payload(for: .all)?.days.rows ?? []
+        let peers = store.syncEnabled && store.showAllDevices ? store.peers : []
+        return AnnualReviewProjection.previousEstimate(year: year, local: local, peers: peers,
+                                                       retained: store.localUsage?.annualPrice)
+    }
+
+    private func acknowledgeStory(_ year: Int) {
+        guard !measuring, WrappedStory.reminderYear(dismissedYear: storyBannerDismissedYear) == year else { return }
+        storyBannerDismissedYear = year
+    }
+
     private func openWrappedStory(year: Int) {
-        storyOrigin = mode
-        storyYear = year
-        withAnimation(.easeInOut(duration: 0.35)) { mode = .wrappedStory }
+        guard !measuring, let onOpenReview else { return }
+        acknowledgeStory(year)
+        onOpenReview(year)
     }
 
     var body: some View {
@@ -466,8 +509,7 @@ struct PanelView: View {
 
     private var panelContent: some View {
         VStack(alignment: .leading, spacing: 13) {
-            // The story has its own Back, local scope label and sharing controls.
-            if mode != .wrappedStory { header }
+            header
             if customDates, let usage = store.usage {
                 DateRangeUsageView(labels: ledgerLabels(for: usage), updated: store.lastUpdated) { customDates = false }
             } else if mode == .quotaHistory {
@@ -475,23 +517,16 @@ struct PanelView: View {
                                  measuring: measuring, antigravity: store.usage?.antigravity)
             } else if mode == .dashboard {
                 DashboardView(store: store, measuring: measuring, onOpenStory: openWrappedStory)
-            } else if mode == .wrappedStory {
-                WrappedStoryView(model: wrappedStory, initialYear: storyYear, measuring: measuring,
-                                 visible: store.popoverVisible) {
-                    withAnimation(.easeInOut(duration: 0.35)) { mode = storyOrigin }
-                }
-                .fittingPanel(height: scrollable ? maxPanelHeight : nil)
             } else if mode == .projects {
                 ProjectTrailView(store: projectTrail, measuring: measuring)
             } else if mode == .settings {
                 settingsContent
             } else {
-                // The year-end receipt is announced on the main page. Once dismissed it is still
-                // offered from the stats page.
-                if WrappedStory.isInSeason(), storyBannerDismissedYear != WrappedStory.year() {
-                    WrappedStoryBanner(year: WrappedStory.year(), onDismiss: {
-                        withAnimation(.easeInOut(duration: 0.25)) { storyBannerDismissedYear = WrappedStory.year() }
-                    }, action: { openWrappedStory(year: WrappedStory.year()) })
+                if let year = storyReminder {
+                    WrappedStoryBanner(year: year, estimate: reminderEstimate(year), onDismiss: {
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { acknowledgeStory(year) }
+                    }, action: { openWrappedStory(year: year) })
+                    .transition(.opacity)
                 }
                 AntigravityRefreshView(state: store.antigravityUpdates) { quota in
                     usageCards(preview: quota)
@@ -499,12 +534,9 @@ struct PanelView: View {
             }
             // 内容比面板短时由上面撑满画布，空出来的高度都给这个 Spacer，页脚贴到底边；
             // 内容长时它高度为 0，页脚照旧跟在内容末尾。量尺寸时不撑，不影响自然高度。
-            if mode != .wrappedStory {
-                // The regular Copy action shares the selected usage range, not the receipt.
-                VStack(spacing: 0) {
-                    Spacer(minLength: 0)
-                    footer
-                }
+            VStack(spacing: 0) {
+                Spacer(minLength: 0)
+                footer
             }
         }
         .padding(Theme.outerPad)
@@ -536,44 +568,44 @@ struct PanelView: View {
     }
 
     // MARK: - 品牌头部
-    // 节日皮肤:特定日期 logo 旁挂个小角标。
-    static func festiveEmoji() -> String? {
-        let c = Calendar.current.dateComponents([.month, .day], from: Date())
-        switch (c.month ?? 0, c.day ?? 0) {
-        case (12, 24), (12, 25): return "🎄"
-        case (1, 1):             return "🎉"
-        case (10, 31):           return "🎃"
-        case (2, 14):            return "❤️"
-        case (2, 16), (2, 17), (2, 18): return "🧧"   // 2026 春节
-        default:                 return nil
-        }
-    }
+    private var compactControls: Bool { pageWidth(for: mode) <= 420 }
 
     var header: some View {
-        HStack(spacing: 9) {
+        // Keep one header height when peer snapshots arrive after the panel opens.
+        let compact = compactControls
+        let scope = hasMultipleDevices && !customDates
+        let showsTimer = !compact || !scope || mode != .cards
+        return HStack(spacing: compact ? 5 : 9) {
             Button {
                 if mode != .cards { withAnimation(.easeInOut(duration: 0.35)) { mode = .cards } }
             } label: {
                 HStack(spacing: 9) {
-                    Image(systemName: "timer")
-                        .font(.system(size: Theme.fontSize(16), weight: .bold))
-                        .foregroundStyle(Theme.brand)
-                        .overlay(alignment: .topTrailing) {
-                            if let e = Self.festiveEmoji() {
-                                Text(e).font(.system(size: Theme.fontSize(11))).offset(x: 7, y: -7)
-                            }
-                        }
+                    if showsTimer {
+                        Image(systemName: "timer")
+                            .font(.system(size: Theme.fontSize(16), weight: .bold))
+                            .foregroundStyle(Theme.brand)
+                            .overlay { BrandDecoration() }
+                    }
                     VStack(alignment: .leading, spacing: 0) {
                         Text("Tokei")
                             .font(.system(size: Theme.fontSize(15), weight: .bold, design: .rounded))
                             .tracking(0.5)
                             .lineLimit(1)
-                        Text(L("知度 · AI 用量"))
-                            .font(.system(size: Theme.fontSize(9)))
-                            .foregroundStyle(Theme.tTertiary)
-                            .lineLimit(1)
+                            .minimumScaleFactor(0.7)
+                            .overlay {
+                                // In a narrow multi-device header the wordmark replaces the timer.
+                                if !showsTimer { BrandDecoration(wordmark: true) }
+                            }
+                        if compact {
+                            updateStamp
+                        } else {
+                            Text(L("知度 · AI 用量"))
+                                .font(.system(size: Theme.fontSize(9)))
+                                .foregroundStyle(Theme.tTertiary)
+                                .lineLimit(1)
+                        }
                     }
-                    .fixedSize(horizontal: true, vertical: false)
+                    .fixedSize(horizontal: !compact, vertical: true)
                 }
                 .contentShape(Rectangle())
             }
@@ -586,14 +618,10 @@ struct PanelView: View {
                     .foregroundStyle(.orange)
                     .help(L("多设备同步已连续失败 %@ 次：%@\n%@", store.syncFailStreak, store.syncStatus, store.syncDetail))
             }
-            Spacer()
+            Spacer(minLength: 0)
             if mode == .dashboard && !customDates && store.usage != nil { dateRangeButton }
-            if hasMultipleDevices && !customDates {
-                deviceScopePicker
-            }
-            Text(store.lastUpdated)
-                .font(.system(size: Theme.fontSize(9.5), design: .monospaced))
-                .foregroundStyle(Theme.tTertiary)
+            if scope { deviceScopePicker }
+            if !compact { updateStamp }
             Button {
                 withAnimation(.easeInOut(duration: 0.35)) { mode = mode == .projects ? .cards : .projects }
             } label: {
@@ -643,6 +671,16 @@ struct PanelView: View {
             .buttonStyle(.plain)
             .tip(L("设置"))
         }
+        .frame(minHeight: compact ? Theme.fontSize(30) : nil)
+    }
+
+    private var updateStamp: some View {
+        Text(store.lastUpdated)
+            .font(.system(size: Theme.fontSize(9.5), design: .monospaced))
+            .foregroundStyle(Theme.tTertiary)
+            .lineLimit(1)
+            .minimumScaleFactor(0.75)
+            .help(store.lastUpdated)
     }
 
     var deviceScopePicker: some View {
@@ -671,7 +709,7 @@ struct PanelView: View {
         if let u = displayUsage(with: quota) {
             let cards = toolCards(for: u)
             HStack(spacing: 6) {
-                SegmentedTabs(sel: $sel)
+                SegmentedTabs(sel: $sel, compact: compactControls)
                 dateRangeButton
             }
             toolCardsLayout(cards.filter { $0.visible && $0.active }, usage: u)
@@ -760,15 +798,16 @@ struct PanelView: View {
                          active: geminiRange.hasUsage || u.antigravity.available || u.antigravity.status != nil,
                          tint: Theme.gemini,
                          content: AnyView(geminiBlock(geminiRange, profiles: u.gemini.profiles ?? [], quota: u.antigravity))),
-            ToolCardItem(id: "cursor", name: "Cursor", visible: showCursor,
-                         active: cursorUsage.totalTokens > 0 || cursorUsage.requests > 0,
+            ToolCardItem(id: "cursor", name: L("Grok Build 账号"), visible: showCursor,
+                         active: cursorUsage.totalTokens > 0 || cursorUsage.requests > 0 ||
+                             (u.cursor.available && (!u.cursor.windows.isEmpty || !u.cursor.details.isEmpty)),
                          tint: Theme.cursor,
-                         presentation: cursorUsage.totalTokens > 0 ? .standard : .compactStatus,
+                         presentation: cursorUsage.totalTokens > 0 || cursorUsage.requests > 0 ? .standard : .compactStatus,
                          content: AnyView(providerQuotaBlock(
-                            "Cursor", quota: u.cursor, usage: cursorUsage,
+                            L("Grok Build 账号"), quota: u.cursor, usage: cursorUsage,
                             modelsOpen: $cursorModelsOpen, tint: Theme.cursor,
                             toolID: "cursor",
-                            setupHint: L("请确认 Cursor.app 已登录；Tokei 会复用其本地登录态读取额度。")))),
+                            setupHint: L("请先登录 Grok Build 桌面端（原 Cursor）。")))),
             ToolCardItem(id: "zed", name: "Zed", visible: showZed, active: showZed,
                          tint: Theme.zed, presentation: .compactStatus,
                          content: AnyView(providerQuotaBlock(
@@ -788,7 +827,7 @@ struct PanelView: View {
                             modelsOpen: $zaiModelsOpen, tint: Theme.zai,
                             toolID: "zai",
                             setupHint: L("请在设置的「Provider 额度」中选择区域并保存 API Key。")))),
-            ToolCardItem(id: "grok", name: "Grok", visible: showGrok,
+            ToolCardItem(id: "grok", name: "Grok Build CLI", visible: showGrok,
                          active: kr.sessions > 0 || kr.usage_calls > 0 || u.grok.pct != nil,
                          tint: Theme.grok,
                          content: AnyView(grokBlock(u.grok, kr))),
@@ -821,12 +860,14 @@ struct PanelView: View {
             ToolCardItem(id: "qodercli", name: "Qoder CLI", visible: showQoderCli,
                          active: qclir.calls > 0 || qclir.totalTokens > 0,
                          tint: Theme.qodercli, content: AnyView(qodercliBlock(
-                            u.qodercli, qclir, name: "Qoder CLI", toolID: "qodercli",
+                            u.qodercli, qclir, name: sessionNames.title(for: "qodercli", fallback: "Qoder CLI"),
+                            toolID: "qodercli",
                             tint: Theme.qodercli, modelsOpen: $qoderCliModelsOpen))),
             ToolCardItem(id: "qodercli_cn", name: "Qoder CN", visible: showQoderCliCN,
                          active: qclicnr.calls > 0 || qclicnr.totalTokens > 0,
                          tint: Theme.qodercliCN, content: AnyView(qodercliBlock(
-                            u.qodercliCN, qclicnr, name: "Qoder CN", toolID: "qodercli_cn",
+                            u.qodercliCN, qclicnr, name: sessionNames.title(for: "qodercli_cn", fallback: "Qoder CN"),
+                            toolID: "qodercli_cn",
                             tint: Theme.qodercliCN, modelsOpen: $qoderCliCNModelsOpen))),
             ToolCardItem(id: "hermes", name: "Hermes", visible: showHermes, active: hr.sessions > 0,
                          tint: Theme.hermes, content: AnyView(hermesBlock(hr, modelsOpen: $hermesModelsOpen))),
@@ -840,7 +881,9 @@ struct PanelView: View {
                          active: lr.tasks > 0 || lr.in + lr.out + lr.cr + lr.cw + lr.reason > 0,
                          tint: Theme.openclaw, content: AnyView(openclawBlock(lr, modelsOpen: $openClawModelsOpen))),
             ToolCardItem(id: "pi", name: "Pi", visible: showPi, active: pr.sessions > 0,
-                         tint: Theme.pi, content: AnyView(tokenUsageBlock(title: "Pi Coding Agent", pr, tint: Theme.pi, modelsOpen: $piModelsOpen, toolID: "pi"))),
+                         tint: Theme.pi, content: AnyView(tokenUsageBlock(
+                            title: sessionNames.title(for: "pi", fallback: "Pi Coding Agent"), pr,
+                            tint: Theme.pi, modelsOpen: $piModelsOpen, toolID: "pi"))),
             ToolCardItem(id: "prime_agent", name: "Prime Agent", visible: showPrimeAgent, active: par.sessions > 0,
                          tint: Theme.primeAgent, content: AnyView(tokenUsageBlock(title: "Prime Agent", par, tint: Theme.primeAgent, modelsOpen: $primeAgentModelsOpen, toolID: "prime_agent"))),
             ToolCardItem(id: "workbuddy", name: "WorkBuddy", visible: showWorkBuddy, active: wr.sessions > 0,
@@ -1042,6 +1085,10 @@ struct PanelView: View {
                          tint: Theme.codex, stale: x.pw_stale == true)
                 CycleSpendRow(tool: "codex", reset: x.rw)
             }
+            if let month = x.monthlyQuota {
+                quotaRow(title: L("月剩余"), pct: month.remaining, reset: month.reset,
+                         tint: Theme.codex, stale: month.stale, belowOne: month.below_one)
+            }
             // Reserve 常驻:额度行跟 5h/周排在一起;按模型紧跟额度行,不跟重置卡/plan隔开。
             if let q = x.reserveQuota, let pct = q.usedPercent {
                 quotaRow(title: L("Reserve 剩余"), pct: 100 - pct, detail: L("常规额度外"),
@@ -1051,7 +1098,7 @@ struct PanelView: View {
             if let reserve, reserve.hasUsage {
                 codexReserveBlock(reserve)
             }
-            if x.p5_stale == true || x.pw_stale == true || x.reserveQuota?.stale == true {
+            if x.p5_stale == true || x.pw_stale == true || x.monthlyQuota?.stale == true || x.reserveQuota?.stale == true {
                 let now = Int(Date().timeIntervalSince1970)
                 let resetPassed = (x.p5_stale == true && (x.r5 ?? Int.max) < now)
                     || (x.pw_stale == true && (x.rw ?? Int.max) < now)
@@ -1099,9 +1146,21 @@ struct PanelView: View {
             if r.sessions > 0 {
                 CostHeadline(value: Fmt.human(r.in + r.out + r.cr + r.cw + r.reason),
                              caption: L("%@ 总量", sel.label), tint: Theme.kimicode)
-                metricGrid([], hit: r.hit, extra: tokenUsageMetrics(r), tint: Theme.kimicode)
+                let metrics: [Metric] = {
+                    var items = tokenUsageMetrics(r, showEmptyCacheWrite: false)
+                    if r.requests > 0 {
+                        items.append(.init("waveform", L("调用"), Fmt.human(r.requests)))
+                    }
+                    if let tools = r.tool_calls, tools > 0 {
+                        items.append(.init("wrench.and.screwdriver", L("工具调用"), Fmt.human(tools)))
+                    }
+                    return items + perfMetrics(r.perf, speedHelp: r.perf.map {
+                        L("按 %@ 次匹配的模型调用计算，输出 Token 总数除以解码总时长，排除首字等待和工具执行。", $0.n)
+                    })
+                }()
+                metricGrid([], hit: r.hit, extra: metrics, tint: Theme.kimicode)
                 if !r.models.isEmpty {
-                    tokenModelDisclosure(r.models, open: $kimiCodeModelsOpen, tint: Theme.kimicode)
+                    tokenModelDisclosure(r.models, open: $kimiCodeModelsOpen, tint: Theme.kimicode, perf: r.perf)
                 }
             } else if x.hasQuota {
                 usageEmptyHint(recent: recentUsageHint { key in
@@ -1118,15 +1177,20 @@ struct PanelView: View {
                 quotaRow(title: L("5h 剩余"), pct: 100 - p5, reset: x.r5,
                          tint: Theme.kimicode, stale: x.p5_stale == true)
             }
+            if let weekly = x.p7 {
+                quotaRow(title: L("周剩余"), pct: 100 - weekly, reset: x.r7,
+                         tint: Theme.kimicode, stale: x.p7_stale == true)
+            }
             if let pw = x.pw {
-                // 接口只给了这一档的重置时刻,没有说周期是周还是月,所以标题不写周期名。
-                quotaRow(title: L("订阅额度剩余"), pct: 100 - pw, reset: x.rw,
+                let title = x.subscription_period == "month" ? L("月剩余") :
+                    x.subscription_period == "week" ? L("周剩余") : L("订阅额度剩余")
+                quotaRow(title: title, pct: 100 - pw, reset: x.rw,
                          tint: Theme.kimicode, stale: x.pw_stale == true)
             }
             if x.hasStaleQuota {
                 staleQuotaFootnote(
                     updated: x.q_updated,
-                    help: L("Kimi Code 的登录态很快到期,过期后 Tokei 不再查询官方额度,也不会代它刷新。在 Kimi Code 里发一条消息即可让它自行刷新,额度随后恢复更新。"))
+                    help: L("Tokei 只读查询额度。登录过期时，请在 Kimi Code CLI 中恢复登录。"))
             }
             if let plan = x.plan, !plan.isEmpty {
                 HStack {
@@ -1143,7 +1207,7 @@ struct PanelView: View {
                 thinDivider
                 quotaStateNotice(
                     title: L("暂未获取到额度数据"),
-                    detail: L("用量统计不受影响；登录 Kimi Code 后会自动展示官方额度。"),
+                    detail: L("桌面端用量可直接统计。查询额度需要有效的 Kimi Code CLI 登录。"),
                     source: L("Kimi Code 本地登录态"),
                     updated: nil,
                     tint: Theme.kimicode
@@ -1286,14 +1350,44 @@ struct PanelView: View {
         }
     }
 
+    @ViewBuilder
     private func geminiQuotaAccounts(_ quota: ProviderQuotaStat) -> some View {
-        ForEach(quota.accounts ?? [quota], id: \.account_id) { account in
+        let activeAccounts = quota.accounts ?? [quota]
+        let activeKeys = Set(activeAccounts.compactMap { account -> String? in
+            if let email = account.account?.trimmingCharacters(in: .whitespacesAndNewlines), !email.isEmpty {
+                return email.lowercased()
+            }
+            if let id = account.account_id?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty {
+                return id.lowercased()
+            }
+            return nil
+        })
+        let otherAccounts = quota.other_accounts.filter { snap in
+            antigravityHistoryOn && !activeKeys.contains(snap.account.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+                && !activeKeys.contains(snap.id.lowercased())
+        }
+        let hasAvailableAccount = activeAccounts.contains(where: \.available)
+        ForEach(Array(activeAccounts.enumerated()), id: \.offset) { _, account in
+            let isLastAvailable = activeAccounts.count == 1
             if account.available {
                 thinDivider
-                providerQuotaContent(account, tint: Theme.gemini)
+                providerQuotaContent(
+                    account,
+                    tint: Theme.gemini,
+                    showCurrentBadge: isLastAvailable && !otherAccounts.isEmpty && !account.stale
+                ) {
+                    if isLastAvailable && !otherAccounts.isEmpty {
+                        thinDivider
+                        antigravityOtherAccountsSection(otherAccounts)
+                    }
+                }
             } else if account.status == "unavailable" {
                 Text(L("暂时无法读取")).foregroundStyle(Theme.tTertiary)
             }
+        }
+        if (!hasAvailableAccount || activeAccounts.count > 1) && !otherAccounts.isEmpty {
+            thinDivider
+            antigravityOtherAccountsSection(otherAccounts)
         }
     }
 
@@ -1428,14 +1522,21 @@ struct PanelView: View {
     ) -> some View {
         let rangeData = usage ?? TokenUsageRange()
         let hasUsage = rangeData.totalTokens > 0 || rangeData.requests > 0
+        let isBuild = toolID == "cursor"
         VStack(alignment: .leading, spacing: 11) {
             cardHeadPlain(title, tint: tint, toolID: hasUsage ? toolID : nil, range: range)
             if hasUsage {
-                providerTokenUsageContent(rangeData, modelsOpen: modelsOpen, tint: tint)
+                providerTokenUsageContent(rangeData, modelsOpen: modelsOpen, tint: tint,
+                    note: isBuild ? L("原 Cursor · 账号用量可能包含 CLI，单列统计") : nil)
+            }
+            if isBuild && quota.usage_fetch?.status == "unavailable" {
+                Text(hasUsage ? L("官方用量暂未更新 · 显示已保存的记录") : L("额度已更新 · 该时段用量明细暂不可用"))
+                    .font(.system(size: Theme.fontSize(8.5)))
+                    .foregroundStyle(Theme.tTertiary)
             }
             if quota.available {
                 if hasUsage { thinDivider }
-                providerQuotaContent(quota, tint: tint)
+                providerQuotaContent(quota, tint: tint, expiresAtReset: isBuild)
             } else if !hasUsage {
                 Text(setupHint)
                     .font(.system(size: Theme.fontSize(10)))
@@ -1449,7 +1550,8 @@ struct PanelView: View {
         _ r: TokenUsageRange,
         modelsOpen: Binding<Bool>?,
         tint: Color,
-        periodLabel: String? = nil
+        periodLabel: String? = nil,
+        note: String? = nil
     ) -> some View {
         var top: [Metric] = []
         if r.cost > 0 {
@@ -1476,7 +1578,7 @@ struct PanelView: View {
                 caption: L("%@ 账号总量", r.coverage.map { L10n.data($0) } ?? periodLabel ?? sel.label),
                 tint: tint
             )
-            Text(L("账号级用量 · 单列统计，避免与本地工具日志重复计算"))
+            Text(note ?? L("账号级用量 · 单列统计，避免与本地工具日志重复计算"))
                 .font(.system(size: Theme.fontSize(8.5)))
                 .foregroundStyle(Theme.tTertiary)
             if !top.isEmpty || !details.isEmpty {
@@ -1497,19 +1599,40 @@ struct PanelView: View {
     func providerQuotaContent(
         _ quota: ProviderQuotaStat, tint: Color, expiresAtReset: Bool = false
     ) -> some View {
-        if quota.plan != nil || quota.account != nil {
+        providerQuotaContent(quota, tint: tint, expiresAtReset: expiresAtReset, showCurrentBadge: false) {
+            EmptyView()
+        }
+    }
+
+    @ViewBuilder
+    func providerQuotaContent<Extra: View>(
+        _ quota: ProviderQuotaStat,
+        tint: Color,
+        expiresAtReset: Bool = false,
+        showCurrentBadge: Bool = false,
+        @ViewBuilder extraContent: () -> Extra
+    ) -> some View {
+        if quota.plan != nil || quota.account != nil || showCurrentBadge {
             HStack(spacing: 6) {
                 if let plan = quota.plan, !plan.isEmpty {
                     providerQuotaPill(plan, tint: tint)
                 }
                 if let account = quota.account, !account.isEmpty {
-                    Text(account)
-                        .font(.system(size: Theme.fontSize(9), design: .monospaced))
-                        .foregroundStyle(Theme.tTertiary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+                    ProviderAccountLabel(account: account)
+                        .id(account)
                 }
                 Spacer(minLength: 0)
+                if showCurrentBadge {
+                    Text(L("当前"))
+                        .font(.system(size: Theme.fontSize(8.5), weight: .semibold))
+                        .foregroundStyle(Color(red: 0.43, green: 0.91, blue: 0.72))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .fill(Color(red: 0.20, green: 0.83, blue: 0.60).opacity(0.16))
+                        )
+                }
             }
         }
 
@@ -1567,6 +1690,8 @@ struct PanelView: View {
             }
         }
 
+        extraContent()
+
         if quota.stale {
             staleQuotaFootnote(
                 updated: quota.updated,
@@ -1580,6 +1705,280 @@ struct PanelView: View {
                 Spacer(minLength: 4)
             }
             .foregroundStyle(Theme.tTertiary)
+        }
+    }
+
+    @ViewBuilder
+    func antigravityOtherAccountsSection(_ accounts: [AntigravityAccountSnapshot]) -> some View {
+        let now = store.antigravityClockNow
+        let sorted = AntigravityAccountMonitor.sorted(accounts, now: now)
+        let readyCount = sorted.filter { $0.status.tone == .ready }.count
+        let visibleItems = showAllAntigravityAccounts ? sorted : Array(sorted.prefix(2))
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 5) {
+                Text(L("其他账号（本机快照）"))
+                    .font(.system(size: Theme.fontSize(9.5)))
+                    .foregroundStyle(Theme.tTertiary)
+                if sorted.count > 1 {
+                    Text("(\(sorted.count))")
+                        .font(.system(size: Theme.fontSize(9), design: .monospaced))
+                        .foregroundStyle(Theme.tTertiary)
+                }
+                Spacer(minLength: 4)
+                if readyCount > 0 {
+                    Text(L("%@ 个预计可用", readyCount))
+                        .font(.system(size: Theme.fontSize(9), weight: .medium))
+                        .foregroundStyle(Color(red: 0.43, green: 0.91, blue: 0.72))
+                } else {
+                    HStack(spacing: 3) {
+                        Image(systemName: antigravityRecoveryNotifOn ? "bell.fill" : "bell.slash")
+                            .font(.system(size: Theme.fontSize(8)))
+                        Text(antigravityRecoveryNotifOn ? L("到点通知已开") : L("到点通知已关"))
+                            .font(.system(size: Theme.fontSize(9)))
+                    }
+                    .foregroundStyle(antigravityRecoveryNotifOn ? Theme.gemini : Theme.tTertiary)
+                }
+            }
+
+            ForEach(visibleItems) { evaluation in
+                antigravityAccountRow(evaluation)
+            }
+
+            if sorted.count > 2 {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        showAllAntigravityAccounts.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(showAllAntigravityAccounts
+                             ? L("收起多余账号")
+                             : L("还有 %@ 个账号 · 展开全部", sorted.count - 2))
+                        Image(systemName: showAllAntigravityAccounts ? "chevron.up" : "chevron.down")
+                            .font(.system(size: Theme.fontSize(7.5), weight: .semibold))
+                    }
+                    .font(.system(size: Theme.fontSize(9.5), weight: .medium))
+                    .foregroundStyle(Theme.tSecondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(Color.white.opacity(0.05))
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSPopover.didCloseNotification)) { _ in
+            revealedAntigravityAccounts.removeAll()
+        }
+    }
+
+    private func antigravityToneColors(_ tone: AntigravityAccountStatusTone) -> (dot: Color, bg: Color, fg: Color) {
+        switch tone {
+        case .ready:
+            return (
+                Color(red: 0.20, green: 0.83, blue: 0.60),
+                Color(red: 0.20, green: 0.83, blue: 0.60).opacity(0.18),
+                Color(red: 0.43, green: 0.91, blue: 0.72)
+            )
+        case .cooling:
+            return (
+                Color(red: 0.96, green: 0.62, blue: 0.04),
+                Color(red: 0.96, green: 0.62, blue: 0.04).opacity(0.18),
+                Color(red: 0.99, green: 0.83, blue: 0.30)
+            )
+        case .exhausted:
+            return (
+                Color(red: 0.94, green: 0.27, blue: 0.27),
+                Color(red: 0.94, green: 0.27, blue: 0.27).opacity(0.18),
+                Color(red: 0.99, green: 0.65, blue: 0.65)
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func antigravityAccountRow(_ evaluation: AntigravityAccountEvaluation) -> some View {
+        let tone = evaluation.status.tone
+        let colors = antigravityToneColors(tone)
+        let isExpanded = expandedAntigravityAccounts.contains(evaluation.id)
+        let isRevealed = revealedAntigravityAccounts.contains(evaluation.id)
+        let displayedEmail = isRevealed
+            ? evaluation.snapshot.account
+            : ProviderAccountLabel.masked(evaluation.snapshot.account)
+        let shortPlan = AntigravityAccountMonitor.shortPlanName(evaluation.snapshot.plan)
+        let fullPlan = evaluation.snapshot.plan?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    if isExpanded {
+                        expandedAntigravityAccounts.remove(evaluation.id)
+                    } else {
+                        expandedAntigravityAccounts.insert(evaluation.id)
+                    }
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(colors.dot)
+                        .frame(width: 6, height: 6)
+                    if let shortPlan {
+                        Text(verbatim: shortPlan)
+                            .font(.system(size: Theme.fontSize(8.5), weight: .semibold, design: .monospaced))
+                            .foregroundStyle(Theme.tSecondary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(Capsule().fill(Theme.gemini.opacity(0.18)))
+                            .fixedSize(horizontal: true, vertical: false)
+                            .help(fullPlan ?? shortPlan)
+                    }
+                    Text(verbatim: displayedEmail)
+                        .font(.system(size: Theme.fontSize(10), design: .monospaced))
+                        .foregroundStyle(Theme.tPrimary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: 4)
+                    Text(evaluation.badgeText)
+                        .font(.system(size: Theme.fontSize(9), weight: .medium, design: .monospaced))
+                        .foregroundStyle(colors.fg)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .fill(colors.bg)
+                        )
+                        .fixedSize(horizontal: true, vertical: false)
+                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                        .font(.system(size: Theme.fontSize(7.5), weight: .semibold))
+                        .foregroundStyle(Theme.tTertiary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                thinDivider
+                VStack(alignment: .leading, spacing: 4) {
+                    if let fullPlan, !fullPlan.isEmpty, fullPlan != shortPlan {
+                        HStack(spacing: 6) {
+                            providerQuotaPill(fullPlan, tint: Theme.gemini)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.bottom, 1)
+                    }
+                    ForEach(evaluation.detailRows) { row in
+                        HStack(spacing: 6) {
+                            Text(L10n.data(row.title))
+                                .font(.system(size: Theme.fontSize(9.5), design: .monospaced))
+                                .foregroundStyle(Theme.tSecondary)
+                            Spacer(minLength: 6)
+                            Text(row.value)
+                                .font(.system(size: Theme.fontSize(9.5), design: .monospaced))
+                                .foregroundStyle(antigravityDetailColor(row.tone))
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        antigravityDetailFootnote(evaluation)
+                        Spacer(minLength: 4)
+                        Button {
+                            if isRevealed {
+                                revealedAntigravityAccounts.remove(evaluation.id)
+                            } else {
+                                revealedAntigravityAccounts.insert(evaluation.id)
+                            }
+                        } label: {
+                            Image(systemName: isRevealed ? "eye.slash" : "eye")
+                                .font(.system(size: Theme.fontSize(9)))
+                                .foregroundStyle(Theme.tTertiary)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help(isRevealed ? L("隐藏账号") : L("显示账号"))
+
+                        Button {
+                            expandedAntigravityAccounts.remove(evaluation.id)
+                            revealedAntigravityAccounts.remove(evaluation.id)
+                            store.removeAntigravityAccount(evaluation.snapshot.account)
+                        } label: {
+                            Text(L("移除"))
+                                .font(.system(size: Theme.fontSize(9), weight: .medium))
+                                .foregroundStyle(Theme.tTertiary)
+                                .underline()
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help(L("从本机快照移除此账号"))
+                    }
+                    .padding(.top, 2)
+                }
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(Color.white.opacity(0.045))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.75)
+                )
+        )
+    }
+
+    private func antigravityDetailColor(_ tone: AntigravityAccountDetailRow.Tone) -> Color {
+        switch tone {
+        case .ready:
+            return Color(red: 0.43, green: 0.91, blue: 0.72)
+        case .exhausted:
+            return Color(red: 0.97, green: 0.44, blue: 0.44)
+        case .normal:
+            return Theme.tSecondary
+        case .muted:
+            return Theme.tTertiary
+        }
+    }
+
+    @ViewBuilder
+    private func antigravityDetailFootnote(_ evaluation: AntigravityAccountEvaluation) -> some View {
+        if antigravityRecoveryNotifOn {
+            switch evaluation.status {
+            case .cooling(let nextReset):
+                if let nextReset {
+                    HStack(spacing: 3) {
+                        Image(systemName: "bell.fill")
+                            .font(.system(size: Theme.fontSize(8)))
+                        Text(L("%@ 到点通知", AntigravityAccountMonitor.hourMinute(nextReset)))
+                            .font(.system(size: Theme.fontSize(9), design: .monospaced))
+                    }
+                    .foregroundStyle(Theme.tTertiary)
+                } else if let updated = evaluation.snapshot.updated {
+                    Text(L("上次记录 %@", AntigravityAccountMonitor.hourMinute(updated)))
+                        .font(.system(size: Theme.fontSize(9), design: .monospaced))
+                        .foregroundStyle(Theme.tTertiary)
+                }
+            case .weeklyExhausted:
+                HStack(spacing: 3) {
+                    Image(systemName: "bell.fill")
+                        .font(.system(size: Theme.fontSize(8)))
+                    Text(L("周重置时通知"))
+                        .font(.system(size: Theme.fontSize(9), design: .monospaced))
+                }
+                .foregroundStyle(Theme.tTertiary)
+            case .recovered, .available, .unknown:
+                if let updated = evaluation.snapshot.updated {
+                    Text(L("上次记录 %@", AntigravityAccountMonitor.hourMinute(updated)))
+                        .font(.system(size: Theme.fontSize(9), design: .monospaced))
+                        .foregroundStyle(Theme.tTertiary)
+                }
+            }
+        } else if let updated = evaluation.snapshot.updated {
+            Text(L("上次记录 %@", AntigravityAccountMonitor.hourMinute(updated)))
+                .font(.system(size: Theme.fontSize(9), design: .monospaced))
+                .foregroundStyle(Theme.tTertiary)
         }
     }
 
@@ -1788,6 +2187,7 @@ struct PanelView: View {
         let hasActivity = r.sessions > 0 || r.calls > 0 || r.turns > 0
         let hasSelectedUsage = usage.totalTokens > 0 || usage.requests > 0
         let usageStatus = stat.quota.usage_fetch?.status
+        let gapLabel = stat.quota.stale ? nil : stat.quota.usage_fetch?.gapLabel
         let quotaUpdated = stat.quota.available && !stat.quota.stale && stat.quota.source == "grok-bot-api"
         let recentUsage: TokenUsageRange? = {
             guard displayedRange == .today, !hasSelectedUsage, usageStatus != "complete",
@@ -1823,7 +2223,7 @@ struct PanelView: View {
                         .font(.system(size: Theme.fontSize(8.5)))
                         .foregroundStyle(Theme.tTertiary)
                 } else if !stat.quota.stale && usageStatus == "partial" {
-                    Text(L("本次官方用量明细可能不全"))
+                    Text(gapLabel ?? L("本次官方用量明细可能不全"))
                         .font(.system(size: Theme.fontSize(8.5)))
                         .foregroundStyle(Theme.tTertiary)
                 }
@@ -1863,6 +2263,11 @@ struct PanelView: View {
             }
             if !hasUsage && (hasActivity || quotaUpdated) {
                 Text(grokBotActivityCaption(stat.quota))
+                    .font(.system(size: Theme.fontSize(8.5)))
+                    .foregroundStyle(Theme.tTertiary)
+            }
+            if let gapLabel, !hasUsage || recentUsage != nil {
+                Text(gapLabel)
                     .font(.system(size: Theme.fontSize(8.5)))
                     .foregroundStyle(Theme.tTertiary)
             }
@@ -1932,7 +2337,7 @@ struct PanelView: View {
         let used = stale && g.reset == nil && g.pct == 0 ? nil : g.pct
         let quotaState = SubscriptionQuotaState.resolve([(value: used, stale: stale)])
         VStack(alignment: .leading, spacing: 11) {
-            cardHead("Grok", tint: Theme.grok, sessions: r.sessions, toolID: "grok")
+            cardHead("Grok Build CLI", tint: Theme.grok, sessions: r.sessions, toolID: "grok")
             if hasUsage {
                 CostHeadline(value: Fmt.human(r.tokens),
                              caption: r.usage_available ? L("%@ 真实用量", sel.label) : L("%@ 上下文快照", sel.label),
@@ -1950,12 +2355,16 @@ struct PanelView: View {
                         }
                         items.append(.init("arrow.up", L("输出"), Fmt.human(r.out)))
                         if r.reason > 0 { items.append(.init("brain", L("推理"), Fmt.human(r.reason))) }
-                        items.append(.init("waveform", L("调用"), "\(r.usage_calls)"))
+                        if r.usage_calls > 0 {
+                            items.append(.init("waveform", L("调用"), "\(r.usage_calls)"))
+                        }
                     }
-                    items.append(contentsOf: [
-                        .init("arrow.triangle.2.circlepath", L("轮次"), "\(r.turns ?? 0)"),
-                        .init("wrench.and.screwdriver", L("工具"), "\(r.tools ?? 0)"),
-                    ])
+                    if let turns = r.turns, turns > 0 {
+                        items.append(.init("arrow.triangle.2.circlepath", L("轮次"), "\(turns)"))
+                    }
+                    if let tools = r.tools, tools > 0 {
+                        items.append(.init("wrench.and.screwdriver", L("工具"), "\(tools)"))
+                    }
                     if let duration = r.duration, duration > 0 {
                         items.append(.init("clock", L("耗时"), Fmt.duration(duration * 1000)))
                     }
@@ -2006,7 +2415,7 @@ struct PanelView: View {
 
             if let pct = used {
                 thinDivider
-                let title = (g.window == "month") ? L("月剩余") : L("周剩余")
+                let title = (g.window == "month") ? L("月剩余") : L("共享周剩余")
                 // 总剩余：同一周额度池。分产品 usagePercent 是该产品在池内的占用占比，不是独立额度剩余。
                 quotaRow(title: title, pct: 100 - pct, reset: g.reset,
                          tint: Theme.grok, stale: stale, dimWhenStale: false)
@@ -2074,8 +2483,8 @@ struct PanelView: View {
             Spacer()
         }
         .foregroundStyle(Theme.tTertiary)
-        .help(stat.source == "live"
-              ? L("已开启 Grok 实时额度查询。Grok Build / API 等为同一周额度池内的占用拆分，共享上方重置时间。")
+        .help(stat.source == "live" || stat.source == "cli"
+              ? L("额度来自当前登录账号。统一订阅的周额度由 Grok Build、Grok 和 Grok Bot 共享。")
               : L("默认只读 ~/.grok 本地日志，不访问网络"))
     }
 
@@ -2091,7 +2500,8 @@ struct PanelView: View {
     /// 账单 product 字段 → 更可读的名称。
     static func grokProductLabel(_ raw: String) -> String {
         switch raw.lowercased() {
-        case "grokbuild": return L("Grok Build（本机 CLI）")
+        case "cursor": return L("Grok Build（桌面端与 CLI）")
+        case "grokbuild": return "Grok Build CLI"
         case "api": return L("开放 API（api.x.ai）")
         case "grokchat": return L("Grok 网页聊天")
         default: return raw
@@ -2101,8 +2511,10 @@ struct PanelView: View {
     /// 分产品占用说明（悬停 / 辅助读屏）。
     static func grokProductHelp(_ raw: String) -> String {
         switch raw.lowercased() {
+        case "cursor":
+            return L("统一版桌面端与 CLI 在共享额度中的占比，账单标记为 Cursor。")
         case "grokbuild":
-            return L("Grok Build / 本机 CLI 编程消耗，占用本周统一额度池的比例。")
+            return L("旧版 Grok Build CLI 在共享额度中的占比。")
         case "api":
             return L("通过 xAI 开放 API（api.x.ai / Console 密钥）调用模型的消耗，与 CLI 共用同一周额度池。")
         case "grokchat":
@@ -2126,7 +2538,7 @@ struct PanelView: View {
                     .font(.system(size: Theme.fontSize(12), weight: .semibold, design: .monospaced))
                     .foregroundStyle(Theme.tPrimary)
             }
-            MiniBar(value: max(0, min(100, 100 - usedPct)), tint: tint.opacity(0.75))
+            MiniBar(value: max(0, min(100, usedPct)), tint: tint.opacity(0.75))
         }
         .help(help)
     }
@@ -2647,7 +3059,8 @@ struct PanelView: View {
         return items
     }
 
-    func tokenUsageMetrics(_ r: TokenUsageRange, inclusiveIO: Bool = false) -> [Metric] {
+    func tokenUsageMetrics(_ r: TokenUsageRange, inclusiveIO: Bool = false,
+                           showEmptyCacheWrite: Bool = true) -> [Metric] {
         if inclusiveIO {
             var items: [Metric] = [
                 .init("arrow.down", L("输入"), Fmt.human(r.in + r.cr + r.cw)),
@@ -2662,8 +3075,10 @@ struct PanelView: View {
             .init("arrow.down", L("输入"), Fmt.human(r.in)),
             .init("arrow.up", L("输出"), Fmt.human(r.out)),
             .init("bolt.fill", L("缓存读"), Fmt.human(r.cr)),
-            .init("square.stack.3d.up.fill", L("缓存写"), Fmt.human(r.cw)),
         ]
+        if r.cw > 0 || showEmptyCacheWrite {
+            items.append(.init("square.stack.3d.up.fill", L("缓存写"), Fmt.human(r.cw)))
+        }
         if r.reason > 0 { items.append(.init("brain", L("推理"), Fmt.human(r.reason))) }
         return items
     }
@@ -3000,6 +3415,7 @@ struct PanelView: View {
                                            pin: m.pin, pout: m.pout, pcr: m.pcr, hit: hit, tint: tint,
                                            componentsAreSubtotals: inclusiveIO, priceRef: m.pref,
                                            tierGroup: CodexTierGroup(m),
+                                           requests: m.requests,
                                            perf: perf?.model(named: m.name))
                         }
                     }
@@ -3145,6 +3561,7 @@ struct PanelView: View {
                          pin: Double, pout: Double, pcr: Double = 0, hit: Double = 0, tint: Color,
                          componentsAreSubtotals: Bool = false, priceRef: String? = nil,
                          tierGroup: CodexTierGroup? = nil,
+                         requests: Int? = nil,
                          perf: PerfModelStat? = nil) -> some View {
         // 跟卡片上的指标一个规格：字号随面板字号设置，数值用主色，标签用次级色。
         // 以前固定 8.5 / 9 号加三级灰，叠在半透明底色上看着发虚。
@@ -3158,6 +3575,9 @@ struct PanelView: View {
                 FlowLayout(spacing: 4) {
                     detailTag("↓ \(Fmt.human(tokIn))", label: L("输入"), tagFont: tagFont, labelFont: labelFont, bg: bg, border: border)
                     detailTag("↑ \(Fmt.human(tokOut))", label: L("输出"), tagFont: tagFont, labelFont: labelFont, bg: bg, border: border)
+                    if let requests, requests > 0 {
+                        detailTag(Fmt.human(requests), label: L("调用"), tagFont: tagFont, labelFont: labelFont, bg: bg, border: border)
+                    }
                     if tokCR > 0 {
                         detailTag("⚡ \(Fmt.human(tokCR))", label: componentsAreSubtotals ? L("其中缓存读") : L("缓存读"),
                                   tagFont: tagFont, labelFont: labelFont, bg: bg, border: border)
@@ -3271,7 +3691,8 @@ struct PanelView: View {
     /// 缓存读数保留到窗口重置。Claude 卡片用下方的更新时间提示新鲜度，
     /// 同一窗口内沿用正常条色。
     func quotaRow(title: String, pct: Double, detail: String? = nil, reset: Int?,
-                  tint: Color, stale: Bool = false, dimWhenStale: Bool = true) -> some View {
+                  tint: Color, stale: Bool = false, dimWhenStale: Bool = true,
+                         belowOne: Bool = false) -> some View {
         let low = pct <= 15 && !stale
         let dimmed = stale && dimWhenStale
         let resetSinceReading = SubscriptionQuotaPresentation.hasResetSinceReading(
@@ -3290,7 +3711,7 @@ struct PanelView: View {
                         .font(.system(size: Theme.fontSize(11), weight: .semibold))
                         .foregroundStyle(Theme.tTertiary)
                 } else {
-                    Text(SubscriptionQuotaPresentation.remainingLabel(pct))
+                    Text(belowOne ? "<1%" : SubscriptionQuotaPresentation.remainingLabel(pct))
                         .font(.system(size: Theme.fontSize(12), weight: .semibold, design: .monospaced))
                         .foregroundStyle(low ? AnyShapeStyle(.red)
                                              : AnyShapeStyle(dimmed ? Theme.tTertiary : Theme.tPrimary))
@@ -3352,19 +3773,24 @@ struct PanelView: View {
     }
 
     var footer: some View {
-        HStack(spacing: 4) {
+        let compact = compactControls
+        return HStack(spacing: 4) {
             disclaimer
-            Spacer()
-            KeepAwakeMenu(ka: store.keepAwake)
+                .lineLimit(compact ? 3 : 2)
+                .minimumScaleFactor(0.8)
+            Spacer(minLength: 0)
+            KeepAwakeMenu(ka: store.keepAwake, compact: compact)
             IconButton(
                 icon: copyFeedback ? "checkmark" : "photo.on.rectangle",
-                label: copyFeedback ? L("已复制") : L("复制")
+                label: copyFeedback ? L("已复制") : L("复制"), compact: compact
             ) {
                 copyUsageImage()
             }
             .disabled(customDates)
-            IconButton(icon: "arrow.clockwise", label: L("刷新")) { store.refresh() }
-            IconButton(icon: "power", label: L("退出")) { NSApp.terminate(nil) }
+            IconButton(icon: "arrow.clockwise", label: L("刷新"), compact: compact) {
+                store.refresh(forceAntigravityQuota: true)
+            }
+            IconButton(icon: "power", label: L("退出"), compact: compact) { NSApp.terminate(nil) }
         }
     }
 
@@ -3464,6 +3890,7 @@ struct PanelView: View {
                     settingsUpdateSection
                     settingsPrivacySection
                     settingsSystemSection
+                    settingsAntigravityNotificationSection
                     settingsReminderSection
                     settingsSyncSection
                     if !store.syncEnabled { settingsRemoteHintSection }
@@ -3835,11 +4262,11 @@ struct PanelView: View {
                 settingsRow("Codex", tint: Theme.codex, isOn: $showCodex)
                 settingsRow("Skydive", tint: Theme.skydive, isOn: $showSkydive)
                 settingsRow("Gemini / Antigravity", tint: Theme.gemini, isOn: $showGemini)
-                settingsRow("Cursor", tint: Theme.cursor, isOn: $showCursor)
+                settingsRow(L("Grok Build 账号"), tint: Theme.cursor, isOn: $showCursor, lines: 2)
+                settingsRow("Grok Build CLI", tint: Theme.grok, isOn: $showGrok, lines: 2)
                 settingsRow("Zed", tint: Theme.zed, isOn: $showZed)
                 settingsRow("Sub2API", tint: Theme.sub2api, isOn: $showSub2API)
                 settingsRow("z.ai / GLM", tint: Theme.zai, isOn: $showZai)
-                settingsRow("Grok", tint: Theme.grok, isOn: $showGrok)
                 settingsRow("Grok Bot", tint: Theme.grokBot, isOn: $showGrokBot)
                 settingsRow("Doubao Work", tint: Theme.doubaoWork, isOn: $showDoubaoWork)
                 settingsRow("Qoder Desktop", tint: Theme.qoder, isOn: $showQoder)
@@ -3882,6 +4309,7 @@ struct PanelView: View {
             if museConfigError {
                 Text(L("无法保存 Muse 设置，请检查本机配置文件。")).foregroundStyle(.red)
             }
+            SessionDirectorySettings { store.refresh() }
         }
         .onChange(of: showQoder) { enabled in
             Self.setQoderIdeEnabled(enabled)
@@ -3919,7 +4347,7 @@ struct PanelView: View {
 
     var settingsProviderQuotaSection: some View {
         settingsSection("key.horizontal.fill", L("Provider 额度")) {
-            Text(L("Cursor 复用 Cursor.app 登录态；Zed 首次使用需允许 Tokei 读取其 Keychain 登录态。Tokei 不保存这些登录密钥。"))
+            Text(L("Grok Build 账号沿用桌面端（原 Cursor）的登录状态。Zed 首次使用需授权读取钥匙串。Tokei 不保存登录密钥。"))
                 .font(.system(size: Theme.fontSize(8.5)))
                 .foregroundStyle(Theme.tTertiary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -4505,6 +4933,34 @@ struct PanelView: View {
                 .background(RoundedRectangle(cornerRadius: 6, style: .continuous)
                     .fill(Color.primary.opacity(0.05)))
             }
+        }
+    }
+
+    var settingsAntigravityNotificationSection: some View {
+        settingsSection("bell.badge", L("额度恢复通知")) {
+            settingsToggleRow(L("保存 Antigravity 离线账号额度"), isOn: $antigravityHistoryOn)
+                .onChange(of: antigravityHistoryOn) { enabled in
+                    if enabled {
+                        store.refresh()
+                    } else {
+                        antigravityRecoveryNotifOn = false
+                        store.clearAntigravityHistory()
+                    }
+                }
+            if antigravityHistoryOn {
+                settingsToggleRow(L("Antigravity 额度恢复通知"), isOn: $antigravityRecoveryNotifOn)
+            }
+
+            if antigravityHistoryOn && antigravityRecoveryNotifOn {
+                settingsActionButton(icon: "bell.badge", title: L("测试提醒")) {
+                    store.antigravityNotifier.testNotification()
+                }
+            }
+
+            Text(L("默认关闭。开启后仅在本机保留账号邮箱、套餐和额度快照，最多 30 天。关闭后清除离线记录。重置时间为估计值。"))
+                .font(.system(size: Theme.fontSize(8.5)))
+                .foregroundStyle(Theme.tTertiary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -5764,14 +6220,14 @@ struct PanelView: View {
     }
 
     func settingsRow(_ name: String, tint: Color, isOn: Binding<Bool>,
-                     accessibilityLabel: String? = nil) -> some View {
+                     accessibilityLabel: String? = nil, lines: Int = 1) -> some View {
         HStack(spacing: 6) {
             Circle().fill(tint.gradient).frame(width: 6, height: 6)
                 .shadow(color: tint.opacity(0.4), radius: 2)
             Text(name)
                 .font(.system(size: Theme.fontSize(11), weight: .medium))
                 .foregroundStyle(Theme.tPrimary)
-                .lineLimit(1)
+                .lineLimit(lines)
                 .minimumScaleFactor(0.72)
                 .allowsTightening(true)
                 .layoutPriority(1)

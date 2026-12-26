@@ -21,6 +21,11 @@ const initial = graph(roots);
 for (const key of ["src/pages/Settings.tsx", "src/pages/Dashboard.tsx", "src/pages/dashboard/year/YearWrapped.tsx", "src/pages/Projects.tsx", "src/pages/QuotaHistory.tsx", "src/lib/share.tsx"]) {
   if (initial.has(key)) throw new Error(`Startup eagerly loads ${key}`);
 }
+for (const key of initial) {
+  if (manifest[key].assets?.some(file => file.includes("/moments-"))) {
+    throw new Error("The annual timeline must load only in the reader");
+  }
+}
 const dictionary = (lang) => {
   const key = Object.keys(manifest).find((key) => key.includes(`/${lang}.lproj/`));
   if (!key) throw new Error(`Missing ${lang} language asset`);
@@ -29,7 +34,7 @@ const dictionary = (lang) => {
 for (const lang of ["zh", "zh-Hant", "zh-Hant-HK", "en", "fr", "ja", "ko"]) {
   const languages = lang === "zh" ? [] : [dictionary(lang)];
   if (lang === "zh-Hant-HK") languages.push(dictionary("zh-Hant"));
-  else if (["fr", "ja", "ko"].includes(lang)) languages.push(dictionary("en"));
+  // fr/ja/ko already include missing English strings from the production plugin.
   const scripts = graph([...roots, ...languages]);
   const files = [...new Set([...scripts].map((key) => manifest[key].file))];
   const bytes = files.reduce((total, file) => total + fs.statSync(path.join(dist, file)).size, 0);

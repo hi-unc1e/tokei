@@ -323,6 +323,7 @@ struct CodexStat: Codable {
     var ranges: CodexRanges
     var reserveRanges: CodexRanges?
     var reserveQuota: CodexReserveQuota?
+    var monthlyQuota: CodexMonthlyQuota?
     var p5: Double?
     var pw: Double?
     var r5: Int?
@@ -342,15 +343,23 @@ struct CodexStat: Codable {
     var excludesSkydive: Bool { subscription == .plus }
 
     var hasQuotaData: Bool {
-        p5 != nil || pw != nil || reserveQuota != nil || (reset_cards?.count ?? 0) > 0
+        p5 != nil || pw != nil || monthlyQuota != nil || reserveQuota != nil || (reset_cards?.count ?? 0) > 0
     }
 
     enum CodingKeys: String, CodingKey {
         case ranges
         case reserveRanges = "reserve_ranges"
         case reserveQuota = "reserve_quota"
+        case monthlyQuota = "monthly_quota"
         case p5, pw, r5, rw, q_updated, p5_stale, pw_stale, plan, reset_cards
     }
+}
+
+struct CodexMonthlyQuota: Codable {
+    var remaining: Double
+    var reset: Int
+    var below_one: Bool
+    var stale: Bool
 }
 
 struct CodexResetCards: Codable {
@@ -794,6 +803,7 @@ struct TokenModelStat: Codable, Identifiable {
     var modelId: String?
     var name: String
     var tokens: Int?
+    var requests: Int?
     var `in`: Int
     var out: Int
     var cr: Int = 0
@@ -815,6 +825,7 @@ struct TokenModelStat: Codable, Identifiable {
         modelId = try c.decodeIfPresent(String.self, forKey: .modelId)
         name = try c.decode(String.self, forKey: .name)
         tokens = try c.decodeIfPresent(Int.self, forKey: .tokens)
+        requests = try? c.decodeIfPresent(Int.self, forKey: .requests)
         `in` = try c.decodeIfPresent(Int.self, forKey: .in) ?? 0
         out = try c.decodeIfPresent(Int.self, forKey: .out) ?? 0
         cr = try c.decodeIfPresent(Int.self, forKey: .cr) ?? 0
@@ -834,7 +845,7 @@ struct TokenModelStat: Codable, Identifiable {
         case modelId = "model_id"
         case serviceTiers = "service_tiers"
         case name, tokens, `in`, out, cr, cw, reason, cost, cost_cny, pin, pout, pcr, pref
-        case credits
+        case credits, requests
     }
 }
 struct HermesRanges: Codable {
@@ -925,6 +936,7 @@ struct TokenUsageRange: Codable {
     var cost: Double
     var credits: Double
     var requests: Int
+    var tool_calls: Int?
     var sessions: Int = 0
     var models: [TokenModelStat] = []
     var coverage: String?
@@ -973,6 +985,7 @@ struct TokenUsageRange: Codable {
         credits = try c.decodeIfPresent(Double.self, forKey: .credits) ?? 0
         cost_cny = try c.decodeIfPresent(Double.self, forKey: .cost_cny)
         requests = try c.decodeIfPresent(Int.self, forKey: .requests) ?? 0
+        tool_calls = try? c.decodeIfPresent(Int.self, forKey: .tool_calls)
         sessions = try c.decodeIfPresent(Int.self, forKey: .sessions) ?? 0
         models = try c.decodeIfPresent([TokenModelStat].self, forKey: .models) ?? []
         coverage = try c.decodeIfPresent(String.self, forKey: .coverage)
@@ -1010,6 +1023,10 @@ struct TokenUsageStat: Codable { var ranges: TokenUsageRanges }
 /// 订阅窗口的周期长度接口没有给,因此只透传它返回的重置时刻,不替它命名周期。
 struct KimiCodeStat: Codable {
     var ranges: TokenUsageRanges
+    var subscription_period: String? = nil
+    var p7: Double? = nil
+    var r7: Int? = nil
+    var p7_stale: Bool? = nil
     var p5: Double? = nil
     var pw: Double? = nil
     var r5: Int? = nil
@@ -1019,8 +1036,8 @@ struct KimiCodeStat: Codable {
     var pw_stale: Bool? = nil
     var plan: String? = nil
 
-    var hasQuota: Bool { p5 != nil || pw != nil }
-    var hasStaleQuota: Bool { p5_stale == true || pw_stale == true }
+    var hasQuota: Bool { p5 != nil || pw != nil || p7 != nil }
+    var hasStaleQuota: Bool { p5_stale == true || pw_stale == true || p7_stale == true }
 }
 
 /// A single quota bucket reported by the QwenWork desktop app.
@@ -1105,24 +1122,91 @@ struct QwenWorkQuota: Codable {
     }
 }
 
-struct ProviderQuotaWindow: Codable, Identifiable {
+struct ProviderQuotaWindow: Codable, Identifiable, Equatable {
     var id = ""
     var title = ""
     var used_pct: Double?
+    var remaining_pct: Double?
     var reset: Int?
     var window_minutes: Int?
     var detail: String?
     var usage_known = true
+    var scope: String?
+
+    var resolvedRemainingPct: Double? {
+        if let remaining = remaining_pct, remaining.isFinite {
+            return max(0, min(100, remaining))
+        }
+        guard usage_known, let used = used_pct, used.isFinite else { return nil }
+        return max(0, min(100, 100 - used))
+    }
+
+    init(
+        id: String = "",
+        title: String = "",
+        used_pct: Double? = nil,
+        remaining_pct: Double? = nil,
+        reset: Int? = nil,
+        window_minutes: Int? = nil,
+        detail: String? = nil,
+        usage_known: Bool = true,
+        scope: String? = nil
+    ) {
+        self.id = id
+        self.title = title.isEmpty ? id : title
+        self.used_pct = used_pct
+        self.remaining_pct = remaining_pct
+        self.reset = reset
+        self.window_minutes = window_minutes
+        self.detail = detail
+        self.usage_known = usage_known
+        self.scope = scope
+    }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
         title = try c.decodeIfPresent(String.self, forKey: .title) ?? id
         used_pct = try? c.decodeIfPresent(Double.self, forKey: .used_pct)
+        remaining_pct = try? c.decodeIfPresent(Double.self, forKey: .remaining_pct)
         reset = try? c.decodeIfPresent(Int.self, forKey: .reset)
         window_minutes = try? c.decodeIfPresent(Int.self, forKey: .window_minutes)
         detail = try? c.decodeIfPresent(String.self, forKey: .detail)
         usage_known = (try? c.decodeIfPresent(Bool.self, forKey: .usage_known)) ?? true
+        scope = try? c.decodeIfPresent(String.self, forKey: .scope)
+    }
+}
+
+struct AntigravityAccountSnapshot: Codable, Identifiable, Equatable {
+    var account: String = ""
+    var plan: String?
+    var windows: [ProviderQuotaWindow] = []
+    var updated: Int?
+
+    var id: String { account.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+
+    init(
+        account: String = "",
+        plan: String? = nil,
+        windows: [ProviderQuotaWindow] = [],
+        updated: Int? = nil
+    ) {
+        self.account = account
+        self.plan = plan
+        self.windows = windows
+        self.updated = updated
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        account = (try? c.decodeIfPresent(String.self, forKey: .account)) ?? ""
+        plan = try? c.decodeIfPresent(String.self, forKey: .plan)
+        windows = (try? c.decodeIfPresent([ProviderQuotaWindow].self, forKey: .windows)) ?? []
+        updated = try? c.decodeIfPresent(Int.self, forKey: .updated)
+    }
+
+    func window(id: String) -> ProviderQuotaWindow? {
+        windows.first { $0.id == id }
     }
 }
 
@@ -1143,9 +1227,17 @@ struct GrokBotUsageFetch: Codable {
     let status: String
     let reported_events: Int?
     let received_events: Int?
+    let accepted_events: Int?
     let latest_day: String?
     let latest_usage: TokenUsageRange?
     let complete_from_day: String?
+
+    var gapLabel: String? {
+        guard status == "partial", let reported = reported_events,
+              let accepted = accepted_events ?? received_events,
+              accepted >= 0, reported > accepted else { return nil }
+        return L("本次明细 %@ / %@ 条", accepted, reported)
+    }
 }
 
 struct ProviderQuotaStat: Codable {
@@ -1185,6 +1277,7 @@ struct ProviderQuotaStat: Codable {
     var source: String?
     var updated: Int?
     var stale = false
+    var other_accounts: [AntigravityAccountSnapshot] = []
 
     /// Only current, known quota readings may become history points.
     func remainingByWindow(at date: Date = Date()) -> [String: Double] {
@@ -1216,6 +1309,7 @@ struct ProviderQuotaStat: Codable {
         source = try? c.decodeIfPresent(String.self, forKey: .source)
         updated = try? c.decodeIfPresent(Int.self, forKey: .updated)
         stale = (try? c.decodeIfPresent(Bool.self, forKey: .stale)) ?? false
+        other_accounts = (try? c.decodeIfPresent([AntigravityAccountSnapshot].self, forKey: .other_accounts)) ?? []
     }
 }
 
@@ -1636,7 +1730,17 @@ extension Usage {
     }
 }
 
+/// Optional local presentation metadata. It is deliberately absent from
+/// Usage.CodingKeys so snapshots shared between devices never include it.
+struct AnnualLedgerPrice: Decodable {
+    let year: Int
+    let cost: Double
+    let cost_cny: Double?
+}
+
 struct Usage: Codable {
+    private enum LocalKeys: String, CodingKey { case annualPrice = "_annual_estimate" }
+    var annualPrice: AnnualLedgerPrice?
     @Boxed var claude: ClaudeStat
     @Boxed var codex: CodexStat
     @Boxed var gemini: GeminiStat
@@ -1690,6 +1794,7 @@ struct Usage: Codable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        annualPrice = try? decoder.container(keyedBy: LocalKeys.self).decode(AnnualLedgerPrice.self, forKey: .annualPrice)
         claude = try c.decode(ClaudeStat.self, forKey: .claude)
         codex = try c.decode(CodexStat.self, forKey: .codex)
         gemini = try c.decode(GeminiStat.self, forKey: .gemini)

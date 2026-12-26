@@ -26,14 +26,17 @@ final class Store: ObservableObject {
     /// 正在跑刷新。空态卡片靠它区分「这个区间真没用量」和「还没刷出来」——
     /// 两者长得一模一样，但一个是结论，一个只是还没轮到。
     @Published var isRefreshing = false
+    @Published var antigravityClockNow = Date()
 
     lazy var syncManager = SyncManager()
     let quotaHistory: QuotaHistoryStore
+    let antigravityNotifier: AntigravityRecoveryNotifier
     private let offline: Bool
     let keepAwake = KeepAwake()
     let sitReminder = SitReminder()
     var autoSyncTimer: Timer?
     private var autoSyncStartupWorkItem: DispatchWorkItem?
+    private var removedAntigravityAccounts: [String: Date] = [:]
 
     @AppStorage("showAllDevices") var showAllDevices = true
     @AppStorage("syncEnabled") var syncEnabled = false
@@ -41,6 +44,7 @@ final class Store: ObservableObject {
     private var retryCount = 0
     private var refreshInFlight = false { didSet { isRefreshing = refreshInFlight } }
     private var refreshPending = false
+    private var forceAntigravityQuotaRefreshPending = false
     private var dashboardPrewarmStarted = false
     private var quotaDetailPrewarmPending = false
     /// 刷新代次。看门狗强制换代后，旧一轮的完成回调不得再碰 refreshInFlight。
@@ -62,6 +66,14 @@ final class Store: ObservableObject {
             fileURL: FileManager.default.temporaryDirectory
                 .appendingPathComponent("tokei-shot-\(UUID().uuidString)/quota_history.json")
         ) : .shared
+        antigravityNotifier = offline
+            ? AntigravityRecoveryNotifier(
+                stateURL: FileManager.default.temporaryDirectory
+                    .appendingPathComponent("tokei-shot-\(UUID().uuidString)/antigravity_notifications.json"),
+                defaults: UserDefaults(suiteName: "com.tokei.offline-shot.\(UUID().uuidString)")!,
+                deliver: { _ in }
+            )
+            : AntigravityRecoveryNotifier()
     }
 
     func applyDisplayMode(updateStatusTitle: Bool = true) {
@@ -107,15 +119,16 @@ final class Store: ObservableObject {
         }
     }
 
-    func refresh(prewarmQuotaDetail: Bool = false) {
+    func refresh(forceAntigravityQuota: Bool = false, prewarmQuotaDetail: Bool = false) {
         guard !offline else { return }
         quotaDetailPrewarmPending = quotaDetailPrewarmPending || prewarmQuotaDetail
         if refreshInFlight {
             refreshPending = true
+            forceAntigravityQuotaRefreshPending = forceAntigravityQuotaRefreshPending || forceAntigravityQuota
             return
         }
         refreshInFlight = true
-        performRefresh()
+        performRefresh(forceAntigravityQuota: forceAntigravityQuota)
     }
 
     /// 打开额度曲线页时立刻取数。
@@ -132,12 +145,12 @@ final class Store: ObservableObject {
         QuotaDetailRepository.shared.load(force: true)
     }
 
-    private func performRefresh() {
+    private func performRefresh(forceAntigravityQuota: Bool = false) {
         lastRefreshStartedAt = Date()
         refreshCycle += 1
         let cycle = refreshCycle
         let startedAt = lastRefreshStartedAt
-        DataLoader.load(onAntigravity: { [weak self] quota in
+        DataLoader.load(forceAntigravityQuota: forceAntigravityQuota, onAntigravity: { [weak self] quota in
             self?.antigravityUpdates.quota = quota
         }) { [weak self] u in
             guard let self = self else { return }
@@ -165,7 +178,22 @@ final class Store: ObservableObject {
                 self.finishRefresh(cycle)
                 return
             }
-            self.prepareRefreshedUsage(local, startedAt: startedAt)
+            var filteredLocal = local
+            if !filteredLocal.antigravity.other_accounts.isEmpty &&
+                !UserDefaults.standard.bool(forKey: AntigravityRecoveryNotifier.historyKey) {
+                filteredLocal.antigravity.other_accounts.removeAll()
+                DataLoader.clearAntigravityHistory()
+            }
+            if !self.removedAntigravityAccounts.isEmpty {
+                filteredLocal.antigravity.other_accounts.removeAll { snapshot in
+                    guard let removedAt = self.removedAntigravityAccounts[snapshot.id] else { return false }
+                    return startedAt <= removedAt
+                }
+                self.removedAntigravityAccounts = self.removedAntigravityAccounts.filter { _, removedAt in
+                    startedAt <= removedAt
+                }
+            }
+            self.prepareRefreshedUsage(filteredLocal, startedAt: startedAt)
         }
     }
 
@@ -208,6 +236,7 @@ final class Store: ObservableObject {
         DashboardRepository.shared.sourceDidRefresh()
         recordQuotaHistory(local, claudeQuotaSource: allDevices)
         applyDisplayMode(updateStatusTitle: false)
+        checkAntigravityRecoveryNotifications()
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm:ss"
         lastUpdated = L("更新 %@", formatter.string(from: Date()))
@@ -231,8 +260,10 @@ final class Store: ObservableObject {
     private func finishRefresh(_ cycle: Int) {
         guard cycle == refreshCycle else { return }
         if refreshPending {
+            let forceAntigravity = forceAntigravityQuotaRefreshPending
             refreshPending = false
-            performRefresh()
+            forceAntigravityQuotaRefreshPending = false
+            performRefresh(forceAntigravityQuota: forceAntigravity)
         } else {
             refreshInFlight = false
         }
@@ -331,6 +362,38 @@ final class Store: ObservableObject {
         }
     }
 
+    func checkAntigravityRecoveryNotifications(now: Date = Date()) {
+        guard !offline else { return }
+        let accounts = localUsage?.antigravity.other_accounts ?? []
+        guard !accounts.isEmpty else { return }
+        if popoverVisible && now.timeIntervalSince(antigravityClockNow) >= 60 {
+            antigravityClockNow = now
+        }
+        if antigravityNotifier.enabled {
+            antigravityNotifier.process(otherAccounts: accounts, now: now)
+        }
+    }
+
+    func clearAntigravityHistory() {
+        guard !offline else { return }
+        localUsage?.antigravity.other_accounts.removeAll()
+        allDevicesUsage?.antigravity.other_accounts.removeAll()
+        usage?.antigravity.other_accounts.removeAll()
+        DataLoader.clearAntigravityHistory()
+    }
+
+    func removeAntigravityAccount(_ account: String) {
+        let key = account.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !key.isEmpty else { return }
+        removedAntigravityAccounts[key] = Date()
+        localUsage?.antigravity.other_accounts.removeAll { $0.id == key }
+        allDevicesUsage?.antigravity.other_accounts.removeAll { $0.id == key }
+        usage?.antigravity.other_accounts.removeAll { $0.id == key }
+        DataLoader.removeAntigravityAccount(account) { [weak self] _ in
+            self?.refresh()
+        }
+    }
+
     func startAutoSync(minutes: Int) {
         guard !offline else { return }
         guard syncEnabled else { stopAutoSync(); return }
@@ -360,6 +423,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     let panelLayout = PanelLayoutContext()
     var statusItem: NSStatusItem!
     var popover = NSPopover()
+    private var annualPanel: AnnualReviewPanel?
+    private var startsInReview = startWithAnnualReview
     /// 每次右键现建，跟随当前界面语言。
     var statusMenu: NSMenu {
         let menu = NSMenu()
@@ -378,6 +443,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let popoverAnchor = PopoverAnchor()
     private var anchorWindowObservers: [NSObjectProtocol] = []
     private var anchorSpaceObserver: NSObjectProtocol?
+    private var lastAntigravityCheckAt = Date.distantPast
     private var menuBarCycleObserver: AnyCancellable?
     private var measurementObservers = Set<AnyCancellable>()
     private var tallestCardRange: RangeKey = .year
@@ -421,9 +487,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 self?.updateStatusTitle()
             }
 
+        if startsInReview {
+            // The direct preview returns to the dashboard on its first Back.
+            panelLayout.pageDidChange(PanelView.initialMode.rawValue, width: panelLayout.contentSize.width)
+        }
         let host = NSHostingController(rootView: PanelView(
             store: store,
-            layout: panelLayout
+            layout: panelLayout,
+            onOpenReview: { [weak self] year in self?.presentAnnualReview(year) }
         ))
         // 页面切换只改变固定画布内部内容，禁止 preferredContentSize 驱动
         // NSPopover 在全屏 Space 中重新选择屏幕和锚点。
@@ -471,6 +542,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.cardsMeasurement = nil }
             .store(in: &measurementObservers)
+        // Re-evaluate local calendar boundaries even if the panel stays open
+        // overnight. Invalidate the next measurement without moving the popover.
+        for name in [Notification.Name.NSCalendarDayChanged, .NSSystemTimeZoneDidChange, .NSSystemClockDidChange] {
+            NotificationCenter.default.publisher(for: name)
+                .receive(on: RunLoop.main)
+                .sink { [weak self] _ in
+                    self?.cardsMeasurement = nil
+                    self?.store.objectWillChange.send()
+                }
+                .store(in: &measurementObservers)
+        }
         QuotaDetailRepository.shared.$payload.dropFirst()
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.cardsMeasurement = nil }
@@ -489,6 +571,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         // 越是盯着面板翻看越不更新。这里每 2 秒空转一次，到点了才真去刷。
         let tick = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
             guard let self = self else { return }
+            let now = Date()
+            if now.timeIntervalSince(self.lastAntigravityCheckAt) >= 15 {
+                self.lastAntigravityCheckAt = now
+                self.store.checkAntigravityRecoveryNotifications(now: now)
+            }
             // 想要的节奏，再按上次耗时退避：一次刷新至少要留出同样长的空闲，
             // 否则扫描慢的机器上刷新会连成一片。快的机器不受影响。
             let wanted = self.store.popoverVisible
@@ -642,7 +729,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         statusItem?.isVisible = true
         DispatchQueue.main.async { [weak self] in
-            guard let self, !self.popover.isShown,
+            guard let self else { return }
+            if self.resumeAnnualReview() { return }
+            guard !self.popover.isShown,
                   let button = self.statusItem?.button, button.window != nil else { return }
             self.popoverAnchorButton = button
             self.togglePopover(anchorButton: button)
@@ -699,7 +788,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         togglePopover(anchorButton: b)
     }
 
+    // A menu-bar app has no Dock window to switch back to after pasting.
+    // Keep the current reader, including its page, artwork and paused playback.
+    @MainActor private func resumeAnnualReview() -> Bool {
+        guard let annualPanel else { return false }
+        annualPanel.present()
+        return true
+    }
+
+    // Never resize or move the menu-bar anchor for an animated page. The
+    // existing popover keeps its tab, scroll position and screen for Back.
+    @MainActor private func presentAnnualReview(_ year: Int) {
+        if resumeAnnualReview() { return }
+        guard let screen = popover.contentViewController?.view.window?.screen
+                ?? popoverAnchorButton?.window?.screen ?? NSScreen.main else { return }
+        let panel = AnnualReviewPanel(on: screen, year: year, store: store) { [weak self] back in
+            guard let self else { return }
+            self.annualPanel = nil
+            if back && !self.popover.isShown { self.togglePopover() }
+        }
+        annualPanel = panel
+        if popover.isShown { popover.performClose(nil) }
+        panel.present()
+    }
+
     @MainActor private func togglePopover(anchorButton b: NSStatusBarButton) {
+        if resumeAnnualReview() { return }
+        if startsInReview {
+            startsInReview = false
+            presentAnnualReview(WrappedStory.year())
+            return
+        }
         if popover.isShown {
             popover.performClose(nil)
         } else {
@@ -787,6 +906,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     func popoverDidShow(_ notification: Notification) {
         store.popoverVisible = true
+        if store.localUsage?.antigravity.other_accounts.isEmpty == false {
+            store.antigravityClockNow = Date()
+        }
     }
 
     func popoverDidClose(_ notification: Notification) {
@@ -804,6 +926,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 // 加 --usage /path/usage.json 时直接渲染这份数据，不跑采集器——用来看过期、空态这类
 // 平时不好凑出来的状态。
 enum Shot {
+    static var range: RangeKey {
+        guard let index = CommandLine.arguments.firstIndex(of: "--range"),
+              CommandLine.arguments.indices.contains(index + 1) else { return .today }
+        return RangeKey(rawValue: CommandLine.arguments[index + 1]) ?? .today
+    }
+
     static var isOffline: Bool {
         CommandLine.arguments.contains("--usage") &&
             (CommandLine.arguments.contains("--shot") || CommandLine.arguments.contains("--share-shot"))
@@ -852,7 +980,7 @@ enum Shot {
             let store = Store(offline: isOffline)
             store.usage = usage
             store.lastUpdated = L("预览")
-            let content = PanelView(store: store, scrollable: false)
+            let content = PanelView(store: store, scrollable: false, initialRange: range)
                 .background(Color(red: 0.22, green: 0.23, blue: 0.26))
             let renderer = ImageRenderer(content: content)
             renderer.scale = 2
@@ -878,14 +1006,7 @@ enum ShareShot {
             exit(1)
         }
         let toolID = CommandLine.arguments[toolIdx + 1]
-        let range: RangeKey = {
-            if let rIdx = CommandLine.arguments.firstIndex(of: "--range"),
-               CommandLine.arguments.count > rIdx + 1,
-               let key = RangeKey(rawValue: CommandLine.arguments[rIdx + 1]) {
-                return key
-            }
-            return .today
-        }()
+        let range = Shot.range
         let stamp = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
         MainActor.assumeIsolated {
             guard let line = UsageSummaryBuilder.line(
@@ -992,13 +1113,16 @@ if let idx = CommandLine.arguments.firstIndex(of: "--wrapped-story-shot") {
     WrappedStoryShot.run(payloadPath: CommandLine.arguments[idx + 1], folder: CommandLine.arguments[idx + 2])
 }
 
+private var startWithAnnualReview = false
 if let idx = CommandLine.arguments.firstIndex(of: "--mode"),
    CommandLine.arguments.count > idx + 1 {
     let modes: [String: PanelView.PanelMode] = [
         "cards": .cards, "settings": .settings, "dashboard": .dashboard,
-        "quota": .quotaHistory, "projects": .projects, "story": .wrappedStory,
+        "quota": .quotaHistory, "projects": .projects,
     ]
-    PanelView.initialMode = modes[CommandLine.arguments[idx + 1]] ?? .cards
+    let mode = CommandLine.arguments[idx + 1]
+    startWithAnnualReview = mode == "story"
+    PanelView.initialMode = startWithAnnualReview ? .dashboard : modes[mode] ?? .cards
 }
 
 // 只读 fixture 只能用于卡片/额度离屏截图，不进入常规应用启动路径。

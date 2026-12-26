@@ -29,6 +29,7 @@ final class DataLoader {
 
     private static let lastUsageURL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent(".tokei/last_usage.json")
+    private static let lastUsageLock = NSLock()
 
     // 采集失败原本只写 GUI 进程的 stderr——那是个黑洞。2026-10 那次采集管道
     // 停摆三天就是因为在用户侧找不到任何现场。落一份滚动日志到 ~/.tokei。
@@ -262,9 +263,25 @@ final class DataLoader {
     /// 缓存目录里两万多个文件，扫一遍要几百毫秒；一次刷新要用两遍，面板开着时 10 秒刷新一次。
     /// 而这份额度要等 Claude 桌面版自己去刷新才会变（几分钟一次），所以 60 秒内直接复用上次的结果。
     private static let claudeQuotaScanReuse: TimeInterval = 60
-    private static var lastClaudeQuotaScan: (at: Date, result: [String: Any]?)?
+    private static var lastClaudeQuotaScan: (at: Date, result: ClaudeQuotaSnapshot?)?
 
     static func scanClaudeQuota(now: Date = Date()) -> [String: Any]? {
+        // Cache the expensive Desktop directory scan only. The CLI may have
+        // finished in the meantime, or a 5h window may just have rolled over.
+        let desktopQuota = scanClaudeDesktopQuota(now: now).map {
+            claudeQuotaDictionary($0, now: Int(now.timeIntervalSince1970))
+        }
+        guard !hasFreshClaudeCoreQuota(desktopQuota),
+              let cliQuota = ClaudeCLIQuotaBridge.cachedQuota(now: now, enabled: { claudeCLIQuotaEnabled }) else {
+            return desktopQuota
+        }
+        guard let desktopQuota else { return cliQuota }
+        let desktopUpdated = intValue(desktopQuota["q_updated"]) ?? 0
+        let cliUpdated = intValue(cliQuota["q_updated"]) ?? 0
+        return cliUpdated >= desktopUpdated ? cliQuota : desktopQuota
+    }
+
+    private static func scanClaudeDesktopQuota(now: Date) -> ClaudeQuotaSnapshot? {
         claudeQuotaScanLock.lock()
         defer { claudeQuotaScanLock.unlock() }
         if let last = lastClaudeQuotaScan {
@@ -276,7 +293,7 @@ final class DataLoader {
         return result
     }
 
-    private static func scanClaudeQuotaNow(now: Date) -> [String: Any]? {
+    private static func scanClaudeQuotaNow(now: Date) -> ClaudeQuotaSnapshot? {
         let nowEpoch = Int(now.timeIntervalSince1970)
         // 上游行为：时钟偏斜相同的未来时间戳文件不可信，超出容差的一律忽略。
         let horizon = now.timeIntervalSince1970 + claudeQuotaFutureSkew
@@ -328,7 +345,7 @@ final class DataLoader {
             }
         }
 
-        let desktopQuota = finishClaudeQuotaScan(
+        return finishClaudeQuotaScan(
             records: records,
             original: original,
             state: &state,
@@ -339,15 +356,6 @@ final class DataLoader {
             nowEpoch: nowEpoch,
             scanDeadline: scanDeadline
         )
-        guard claudeCLIQuotaEnabled,
-              !hasFreshClaudeCoreQuota(desktopQuota),
-              let cliQuota = ClaudeCLIQuotaBridge.fetchQuota(now: now) else {
-            return desktopQuota
-        }
-        guard let desktopQuota else { return cliQuota }
-        let desktopUpdated = intValue(desktopQuota["q_updated"]) ?? 0
-        let cliUpdated = intValue(cliQuota["q_updated"]) ?? 0
-        return cliUpdated >= desktopUpdated ? cliQuota : desktopQuota
     }
 
     private static func hasFreshClaudeCoreQuota(_ quota: [String: Any]?) -> Bool {
@@ -409,8 +417,7 @@ final class DataLoader {
             state.scanBoundary = []
         }
         if state != original { saveClaudeQuotaState(state) }
-        guard let snapshot = state.snapshot else { return nil }
-        return claudeQuotaDictionary(snapshot, now: nowEpoch)
+        return state.snapshot
     }
 
     private static func zstdDecompress(_ src: Data) -> Data? {
@@ -562,6 +569,20 @@ final class DataLoader {
 
     static func loadSync() -> Usage? { runScript() }
 
+    /// Keep only the local ledger totals needed by the reminder across a cold launch.
+    /// Shared snapshots and unrelated collector metadata never supply this hint.
+    static func usageObject(from data: Data, local: Bool) throws -> [String: Any]? {
+        guard var raw = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        let estimate = raw.removeValue(forKey: "_annual_estimate") as? [String: Any]
+        for key in raw.keys where key.hasPrefix("_") { raw.removeValue(forKey: key) }
+        if local, let estimate {
+            raw["_annual_estimate"] = estimate.filter {
+                ["year", "cost", "cost_cny"].contains($0.key) && $0.value is NSNumber
+            }
+        }
+        return raw
+    }
+
     static func loadCachedUsage() -> Usage? {
         var candidates = [lastUsageURL]
         if let config = SyncManager.loadConfig() {
@@ -581,9 +602,8 @@ final class DataLoader {
 
         for url in candidates {
             guard let data = try? Data(contentsOf: url),
-                  var raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+                  var raw = try? usageObject(from: data, local: url == lastUsageURL)
             else { continue }
-            for key in raw.keys where key.hasPrefix("_") { raw.removeValue(forKey: key) }
             if var claude = raw["claude"] as? [String: Any] {
                 normalizeClaudeQuota(&claude)
                 raw["claude"] = claude
@@ -592,14 +612,25 @@ final class DataLoader {
                   var usage = try? Usage.decode(from: cleaned)
             else { continue }
             if url != lastUsageURL { usage.opencode.quota = nil }
+            if url != lastUsageURL || !UserDefaults.standard.bool(forKey: AntigravityRecoveryNotifier.historyKey) {
+                usage.antigravity.other_accounts = []
+            }
             return usage
         }
         return nil
     }
 
-    static func load(onAntigravity: @escaping (ProviderQuotaStat) -> Void, _ completion: @escaping (Usage?) -> Void) {
+    static func load(
+        forceAntigravityQuota: Bool = false,
+        onAntigravity: @escaping (ProviderQuotaStat) -> Void = { _ in },
+        _ completion: @escaping (Usage?) -> Void
+    ) {
         DispatchQueue.global(qos: .utility).async {
-            let usage = runScript(args: ["--json", "--no-sync-snapshot", "--stream-antigravity"]) { pipe in
+            var args = ["--json", "--no-sync-snapshot", "--stream-antigravity"]
+            if forceAntigravityQuota {
+                args.append("--force-antigravity-quota")
+            }
+            let usage = runScript(args: args) { pipe in
                 UsageRefreshOutput.read(from: pipe) { data in
                     guard let quota = try? JSONDecoder().decode(ProviderQuotaStat.self, from: data),
                           quota.available, quota.accounts?.isEmpty == false else { return }
@@ -623,8 +654,7 @@ final class DataLoader {
         }
         let data = result.stdoutData
         do {
-            guard var raw = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
-            for key in raw.keys where key.hasPrefix("_") { raw.removeValue(forKey: key) }
+            guard var raw = try usageObject(from: data, local: args.contains("--no-sync-snapshot")) else { return nil }
             if var claude = raw["claude"] as? [String: Any] {
                 let scriptHasQuota = numberValue(claude["q5"]) != nil ||
                     numberValue(claude["q7"]) != nil ||
@@ -663,6 +693,8 @@ final class DataLoader {
     }
 
     private static func persistCachedUsage(_ data: Data) {
+        lastUsageLock.lock()
+        defer { lastUsageLock.unlock() }
         do {
             try FileManager.default.createDirectory(
                 at: lastUsageURL.deletingLastPathComponent(),
@@ -675,6 +707,56 @@ final class DataLoader {
             )
         } catch {
             fputs("Tokei usage cache write failed: \(error)\n", stderr)
+        }
+    }
+
+    static func clearAntigravityHistory() {
+        DispatchQueue.global(qos: .utility).async {
+            removeAntigravityAccountFromCachedUsage(nil)
+            _ = runScriptRaw(args: ["--clear-antigravity-history"], timeout: 10)
+        }
+    }
+
+    static func removeAntigravityAccount(_ account: String, completion: ((Bool) -> Void)? = nil) {
+        let trimmed = account.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            DispatchQueue.main.async { completion?(false) }
+            return
+        }
+        DispatchQueue.global(qos: .utility).async {
+            removeAntigravityAccountFromCachedUsage(trimmed.lowercased())
+            let key = AntigravityRecoveryNotifier.accountKey(trimmed)
+            let result = runScriptRaw(args: ["--remove-antigravity-account", key], timeout: 15)
+            let ok = !result.timedOut && result.exitCode == 0
+            if !ok {
+                fputs("Tokei remove antigravity account failed: exit=\(result.exitCode) timeout=\(result.timedOut)\n", stderr)
+            }
+            DispatchQueue.main.async { completion?(ok) }
+        }
+    }
+
+    private static func removeAntigravityAccountFromCachedUsage(_ lowercasedAccount: String?) {
+        lastUsageLock.lock()
+        defer { lastUsageLock.unlock() }
+        guard let data = try? Data(contentsOf: lastUsageURL),
+              var raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              var antigravity = raw["antigravity"] as? [String: Any],
+              let others = antigravity["other_accounts"] as? [[String: Any]] else { return }
+        let filtered = others.filter { item in
+            let acct = (item["account"] as? String ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            return lowercasedAccount != nil && acct != lowercasedAccount
+        }
+        guard filtered.count != others.count else { return }
+        antigravity["other_accounts"] = filtered
+        raw["antigravity"] = antigravity
+        if let updated = try? JSONSerialization.data(withJSONObject: raw) {
+            try? updated.write(to: lastUsageURL, options: .atomic)
+            try? FileManager.default.setAttributes(
+                [.posixPermissions: 0o600],
+                ofItemAtPath: lastUsageURL.path
+            )
         }
     }
 
@@ -831,7 +913,8 @@ final class DataLoader {
         let projectsOnly = args.first == "--projects"
         let yearReview = args.first == "--dashboard" && args.count == 3 && args[1] == "--period"
             && args[2].count == 4 && args[2].allSatisfy(\.isNumber)
-        let ledgerOnly = args.contains("--date-range") || yearReview
+        let historyOnly = args.first == "--remove-antigravity-account" || args.first == "--clear-antigravity-history"
+        let ledgerOnly = args.contains("--date-range") || yearReview || historyOnly
         if ledgerOnly {
             // The date picker and year review only read local history. No credential helpers or quota queries.
             environment = environment.filter { ["HOME", "PATH", "LANG", "LC_ALL", "TMPDIR"].contains($0.key) }
@@ -851,7 +934,8 @@ final class DataLoader {
         }
         let localOnly = ledgerOnly || args.contains("--local-only")
         let openCodeGoLookup = args.contains("--json") &&
-            args.allSatisfy { $0 == "--json" || $0 == "--no-sync-snapshot" || $0 == "--stream-antigravity" }
+            args.allSatisfy { $0 == "--json" || $0 == "--no-sync-snapshot" || $0 == "--stream-antigravity"
+                || $0 == "--force-antigravity-quota" }
         environment.removeValue(forKey: "TOKEI_OPENCODE_GO_API_KEY")
         environment.removeValue(forKey: "TOKEI_OPENCODE_GO_QUOTA")
         environment.removeValue(forKey: "TOKEI_OPENCODE_GO_REQUIRES_OVERRIDE")
@@ -863,6 +947,10 @@ final class DataLoader {
             for (key, value) in ProviderCredentialStore.environmentOverrides() {
                 environment[key] = value
             }
+        }
+        if !localOnly && !projectsOnly {
+            environment["TOKEI_ANTIGRAVITY_HISTORY"] = UserDefaults.standard.bool(
+                forKey: AntigravityRecoveryNotifier.historyKey) ? "1" : "0"
         }
         proc.environment = environment
         let outPipe = Pipe()
