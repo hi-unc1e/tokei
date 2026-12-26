@@ -495,8 +495,16 @@ struct WrappedReceiptPage: Equatable {
     var coffeeRing = false
 
     var allText: [String] {
-        [label, hero, heroSuffix, caption, note, stamp, footer].compactMap { $0 }
-            + (estimate?.lines ?? []) + (rows + extra).flatMap { [$0.name, $0.value] } + caveats + (chart?.tickLabels ?? [])
+        // 拆成具名子表达式：单链拼接会让类型检查超时（与 QuotaHistoryProjection 同类）
+        var texts = [label, hero, heroSuffix, caption, note, stamp, footer].compactMap { $0 }
+        texts += estimate?.lines ?? []
+        for row in rows + extra {
+            texts.append(row.name)
+            texts.append(row.value)
+        }
+        texts += caveats
+        texts += chart?.tickLabels ?? []
+        return texts
     }
 }
 

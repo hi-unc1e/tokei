@@ -374,7 +374,7 @@ final class DataLoader {
         initialScan: Bool,
         nowEpoch: Int,
         scanDeadline: Date
-    ) -> [String: Any]? {
+    ) -> ClaudeQuotaSnapshot? {
         if initialScan { state.lastFullScan = nowEpoch }
         let retryInterval = state.snapshot == nil
             ? claudeQuotaRetryScanInterval
