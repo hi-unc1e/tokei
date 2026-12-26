@@ -21,6 +21,21 @@ BLACKLIST=(
     'dl\.lanshuagent\.com	上游作者的私有下载/更新 CDN：本 fork 的更新与分发一律走本仓库（hi-unc1e/tokei）的 GitHub Releases，禁止回退'
 )
 
+# --file <path>：只检测单个文件（供同步 workflow 自动剔除上游新增的黑名单文件）
+if [ "${1:-}" = "--file" ]; then
+    f="${2:?usage: check_blacklist.sh --file <path>}"
+    [ -f "$f" ] || exit 0
+    fail=0
+    for entry in "${BLACKLIST[@]}"; do
+        pattern="${entry%%	*}"
+        if grep -qE "$pattern" "$f" 2>/dev/null; then
+            echo "❌ 黑名单命中($f): /$pattern/" >&2
+            fail=1
+        fi
+    done
+    exit $fail
+fi
+
 STAGED=0
 [ "${1:-}" = "--staged" ] && STAGED=1
 
