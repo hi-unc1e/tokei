@@ -1129,6 +1129,7 @@ struct ProviderQuotaWindow: Codable, Identifiable, Equatable {
     var title = ""
     var used_pct: Double?
     var remaining_pct: Double?
+    var remaining_label: String?
     var reset: Int?
     var window_minutes: Int?
     var detail: String?
@@ -1171,6 +1172,7 @@ struct ProviderQuotaWindow: Codable, Identifiable, Equatable {
         title = try c.decodeIfPresent(String.self, forKey: .title) ?? id
         used_pct = try? c.decodeIfPresent(Double.self, forKey: .used_pct)
         remaining_pct = try? c.decodeIfPresent(Double.self, forKey: .remaining_pct)
+        remaining_label = try? c.decodeIfPresent(String.self, forKey: .remaining_label)
         reset = try? c.decodeIfPresent(Int.self, forKey: .reset)
         window_minutes = try? c.decodeIfPresent(Int.self, forKey: .window_minutes)
         detail = try? c.decodeIfPresent(String.self, forKey: .detail)
@@ -1233,12 +1235,22 @@ struct GrokBotUsageFetch: Codable {
     let latest_day: String?
     let latest_usage: TokenUsageRange?
     let complete_from_day: String?
+    let billing_latest: String?
+
+    var billingLabel: String? {
+        guard let latest = billing_latest, !latest.isEmpty else { return nil }
+        return status == "partial"
+            ? L("接口明细不全 · 最新账单 %@", latest)
+            : L("最新账单记录 · %@", latest)
+    }
 
     var gapLabel: String? {
         guard status == "partial", let reported = reported_events,
               let accepted = accepted_events ?? received_events,
               accepted >= 0, reported > accepted else { return nil }
-        return L("本次明细 %@ / %@ 条", accepted, reported)
+        return accepted == 0
+            ? L("本次未获取到可计量的 Token 明细")
+            : L("本次明细 %@ / %@ 条", accepted, reported)
     }
 }
 
@@ -1782,6 +1794,7 @@ struct Usage: Codable {
     @Boxed var antigravity: ProviderQuotaStat
     @Boxed var cursor: ProviderQuotaStat
     @Boxed var zed: ProviderQuotaStat
+    @Boxed var kiro: ProviderQuotaStat
     @Boxed var sub2api: ProviderQuotaStat
     @Boxed var zai: ProviderQuotaStat
 
@@ -1793,7 +1806,7 @@ struct Usage: Codable {
         case openclaw, pi, workbuddy, workbuddyAI = "workbuddy_ai"
         case codebuddy
         case deepseekHarness = "deepseek_harness", opencode, qwencode
-        case qwenwork, kimicode, musecode, cmdcode, reasonix, trae_cli, copilot, prime_agent, devin, minimax, antigravity, cursor, zed, sub2api, zai
+        case qwenwork, kimicode, musecode, cmdcode, reasonix, trae_cli, copilot, prime_agent, devin, minimax, antigravity, cursor, zed, kiro, sub2api, zai
     }
 
     init(from decoder: Decoder) throws {
@@ -1840,6 +1853,7 @@ struct Usage: Codable {
         antigravity = try c.decodeIfPresent(ProviderQuotaStat.self, forKey: .antigravity) ?? ProviderQuotaStat()
         cursor = try c.decodeIfPresent(ProviderQuotaStat.self, forKey: .cursor) ?? ProviderQuotaStat()
         zed = try c.decodeIfPresent(ProviderQuotaStat.self, forKey: .zed) ?? ProviderQuotaStat()
+        kiro = (try? c.decode(ProviderQuotaStat.self, forKey: .kiro)) ?? ProviderQuotaStat()
         sub2api = try c.decodeIfPresent(ProviderQuotaStat.self, forKey: .sub2api) ?? ProviderQuotaStat()
         zai = try c.decodeIfPresent(ProviderQuotaStat.self, forKey: .zai) ?? ProviderQuotaStat()
     }
@@ -2001,6 +2015,18 @@ enum Fmt {
         if days <= 7 { return L("%@天前", days) }
         if days <= 30 { return L("%@周前", days / 7) }
         return L("%@月前", days / 30)
+    }
+}
+
+enum RoutedEstimate {
+    // Compare the collector's stable wire label before applying display localization.
+    static func unresolved(_ name: String) -> Bool {
+        name == "路由模型未识别" || name.hasPrefix("group/") // l10n-ignore
+    }
+
+    static func label(_ cost: Double, unresolved: Bool) -> String {
+        // A separately priced search or another known model can still have a cost.
+        cost == 0 && unresolved ? "—" : nativeMoney(cost)
     }
 }
 

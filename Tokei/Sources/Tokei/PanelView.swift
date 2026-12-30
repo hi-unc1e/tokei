@@ -256,6 +256,8 @@ struct PanelView: View {
     @AppStorage("showGemini") private var showGemini = true
     @AppStorage("showCursor") private var showCursor = false
     @AppStorage("showZed") private var showZed = false
+    @AppStorage("showKiro") private var showKiro = false
+    @State private var kiroConfigError = false
     @AppStorage("showSub2API") private var showSub2API = false
     @AppStorage("showZai") private var showZai = false
     @AppStorage("showGrok") private var showGrok = true
@@ -323,7 +325,7 @@ struct PanelView: View {
     private var toolVisibility: UsageToolVisibility {
         UsageToolVisibility(
             claude: showClaude, codex: showCodex, skydive: showSkydive, gemini: showGemini,
-            cursor: showCursor, zed: showZed, sub2api: showSub2API, zai: showZai,
+            cursor: showCursor, zed: showZed, kiro: showKiro, sub2api: showSub2API, zai: showZai,
             grok: showGrok,
             grokBot: showGrokBot,
             doubaoWork: showDoubaoWork,
@@ -343,7 +345,7 @@ struct PanelView: View {
 
     private var visibleCount: Int {
         [showClaude, showCodex, showSkydive && store.usage?.skydive.hasActivity == true,
-         showGemini, showCursor, showZed, showSub2API, showZai,
+         showGemini, showCursor, showZed, showKiro, showSub2API, showZai,
          showGrok, showGrokBot, showDoubaoWork, showQoder, showQoderWork, showQoderCli, showQoderCliCN, showHermes,
          showZcode, showMimoCode, showDevEcoCode,
          showOpenClaw, showPi, showWorkBuddy, showWorkBuddyAI, showDeepSeekHarness,
@@ -523,6 +525,11 @@ struct PanelView: View {
                                  measuring: measuring, antigravity: store.usage?.antigravity,
                                  mergeAntigravityWeeks: store.syncEnabled && store.showAllDevices &&
                                      store.syncManager.config?.sync_antigravity_weekly == true)
+                    .onChange(of: store.usage?.antigravity.updated) { _ in
+                        // A confirmed refill can keep the same weekly deadline.
+                        guard !measuring, store.popoverVisible else { return }
+                        store.loadQuotaDetail()
+                    }
             } else if mode == .dashboard {
                 DashboardView(store: store, measuring: measuring, onOpenStory: openWrappedStory)
             } else if mode == .projects {
@@ -825,6 +832,11 @@ struct PanelView: View {
                          content: AnyView(providerQuotaBlock(
                             "Zed", quota: u.zed, tint: Theme.zed,
                             setupHint: L("请先在 Zed 中登录 GitHub，再到设置的「Provider 额度」中授权读取登录态。")))),
+            ToolCardItem(id: "kiro", name: "Kiro", visible: showKiro, active: showKiro,
+                         tint: Theme.kiro, presentation: .compactStatus,
+                         content: AnyView(providerQuotaBlock(
+                            "Kiro", quota: u.kiro, tint: Theme.kiro,
+                            setupHint: kiroQuotaHint(u.kiro.status)))),
             ToolCardItem(id: "sub2api", name: "Sub2API", visible: showSub2API, active: showSub2API,
                          tint: Theme.sub2api, presentation: .compactStatus,
                          content: AnyView(providerQuotaBlock(
@@ -1006,15 +1018,17 @@ struct PanelView: View {
         VStack(alignment: .leading, spacing: 11) {
             cardHead("Claude Code", tint: Theme.claude, sessions: r.sessions, toolID: "claude")
             if r.hasUsage {
+                let unresolved = r.models.contains { RoutedEstimate.unresolved($0.name) }
                 CostHeadline(value: Fmt.human(r.in + r.out + r.cr + r.cw), caption: L("%@ 总量", sel.label), tint: Theme.claude)
                 metricGrid([
-                    .init("dollarsign.circle", L("≈成本"), String(format: "$%.2f", r.cost)),
+                    .init("dollarsign.circle", L("≈成本"), RoutedEstimate.label(r.cost, unresolved: unresolved)),
                 ], hit: r.hit, extra: [
                     .init("arrow.down", L("输入"), Fmt.human(r.in)),
                     .init("arrow.up", L("输出"), Fmt.human(r.out)),
                     .init("bolt.fill", L("缓存读"), Fmt.human(r.cr)),
                     .init("square.stack.3d.up.fill", L("缓存写"), Fmt.human(r.cw)),
                 ] + perfMetrics(r.perf), tint: Theme.claude)
+                if unresolved { unresolvedRouteNote }
                 let models = r.models.filter { $0.name != "合成" } // l10n-ignore
                 if !models.isEmpty {
                     modelDisclosure(models, open: $claudeModelsOpen, tint: Theme.claude) { m in
@@ -1078,13 +1092,14 @@ struct PanelView: View {
         VStack(alignment: .leading, spacing: 11) {
             cardHead("Codex", tint: Theme.codex, sessions: r.sessions, toolID: "codex")
             if r.hasUsage {
+                let unresolved = r.models.contains { RoutedEstimate.unresolved($0.name) }
                 let combined = store.syncEnabled && store.showAllDevices
                     && r.tokens > (store.localUsage?.codex.ranges.get(sel).tokens ?? r.tokens)
                 CostHeadline(value: Fmt.human(r.tokens),
                              caption: combined ? L("%@ 总量 · 多设备会话", sel.label) : L("%@ 总量 · 本机会话", sel.label),
                              tint: Theme.codex)
                     .help(L("按所选日期汇总设备上的会话和已保存历史，可能与 Codex 账号累计不同。"))
-                metricGrid([.init("dollarsign.circle", L("≈成本"), String(format: "$%.2f", r.cost))],
+                metricGrid([.init("dollarsign.circle", L("≈成本"), RoutedEstimate.label(r.cost, unresolved: unresolved))],
                     hit: r.hit, extra: {
                     var items: [Metric] = [
                         .init("arrow.down", L("输入"), Fmt.human(r.in)),
@@ -1094,6 +1109,7 @@ struct PanelView: View {
                     if r.reason > 0 { items.append(.init("brain", L("推理"), Fmt.human(r.reason))) }
                     return items + perfMetrics(r.perf)
                 }(), tint: Theme.codex)
+                if unresolved { unresolvedRouteNote }
                 if !r.models.isEmpty {
                     tokenModelDisclosure(r.models, open: $codexModelsOpen, tint: Theme.codex,
                                          reasonIncludedInOutput: true, perf: r.perf)
@@ -1540,6 +1556,16 @@ struct PanelView: View {
     }
 
     // MARK: - CodexBar-compatible quota providers
+    private func kiroQuotaHint(_ status: String?) -> String {
+        switch status {
+        case "missing_cli": return L("请先安装 Kiro CLI 并登录。")
+        case "check_login": return L("请在 Kiro CLI 中检查登录状态。")
+        case "no_details": return L("Kiro 未返回月度明细，请在 CLI 中核对 /usage。")
+        case nil: return L("正在查询 Kiro 额度…")
+        default: return L("暂时无法获取 Kiro 额度，稍后会自动重试。")
+        }
+    }
+
     @ViewBuilder
     func providerQuotaBlock(
         _ title: String,
@@ -1582,6 +1608,7 @@ struct PanelView: View {
         modelsOpen: Binding<Bool>?,
         tint: Color,
         periodLabel: String? = nil,
+        requestLabel: String = L("请求"),
         note: String? = nil
     ) -> some View {
         var top: [Metric] = []
@@ -1589,7 +1616,7 @@ struct PanelView: View {
             top.append(.init("dollarsign.circle", L("API 价"), String(format: "$%.2f", r.cost)))
         }
         if r.requests > 0 {
-            top.append(.init("arrow.triangle.2.circlepath", L("请求"), Fmt.human(r.requests)))
+            top.append(.init("arrow.triangle.2.circlepath", requestLabel, Fmt.human(r.requests)))
         }
         var details: [Metric] = []
         if r.hasComponents {
@@ -1679,7 +1706,8 @@ struct PanelView: View {
                     reset: window.reset,
                     tint: tint,
                     stale: stale,
-                    dimWhenStale: !expiresAtReset
+                    dimWhenStale: !expiresAtReset,
+                    remainingLabel: window.id == "kiro-month" ? window.remaining_label : nil
                 )
             } else {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -2218,6 +2246,7 @@ struct PanelView: View {
         let hasActivity = r.sessions > 0 || r.calls > 0 || r.turns > 0
         let hasSelectedUsage = usage.totalTokens > 0 || usage.requests > 0
         let usageStatus = stat.quota.usage_fetch?.status
+        let billingLabel = stat.quota.usage_fetch?.billingLabel
         let gapLabel = stat.quota.stale ? nil : stat.quota.usage_fetch?.gapLabel
         let quotaUpdated = stat.quota.available && !stat.quota.stale && stat.quota.source == "grok-bot-api"
         let recentUsage: TokenUsageRange? = {
@@ -2243,10 +2272,15 @@ struct PanelView: View {
                     recentUsage ?? usage,
                     modelsOpen: $grokBotModelsOpen,
                     tint: Theme.grokBot,
-                    periodLabel: periodLabel
+                    periodLabel: periodLabel,
+                    requestLabel: L("计量记录")
                 )
                 if recentUsage != nil {
                     Text(L("今日 Token 明细待更新"))
+                        .font(.system(size: Theme.fontSize(8.5)))
+                        .foregroundStyle(Theme.tTertiary)
+                } else if let billingLabel {
+                    Text(billingLabel)
                         .font(.system(size: Theme.fontSize(8.5)))
                         .foregroundStyle(Theme.tTertiary)
                 } else if usageStatus == "unavailable" {
@@ -2297,8 +2331,8 @@ struct PanelView: View {
                     .font(.system(size: Theme.fontSize(8.5)))
                     .foregroundStyle(Theme.tTertiary)
             }
-            if let gapLabel, !hasUsage || recentUsage != nil {
-                Text(gapLabel)
+            if let detail = billingLabel ?? gapLabel, !hasUsage || recentUsage != nil {
+                Text(detail)
                     .font(.system(size: Theme.fontSize(8.5)))
                     .foregroundStyle(Theme.tTertiary)
             }
@@ -3061,11 +3095,20 @@ struct PanelView: View {
         return nativeMoney(r.cost, r.cost_cny)
     }
 
+    private var unresolvedRouteNote: some View {
+        Text(L("已统计未识别路由的 Token，未估算其模型费用。"))
+            .font(.system(size: Theme.fontSize(9)))
+            .foregroundStyle(Theme.tTertiary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
     /// 写明哪些模型没算进「≈成本」，免得把部分成本当成全部花费。
     @ViewBuilder
     func unpricedModelsNote(_ models: [TokenModelStat]) -> some View {
         let unpriced = unpricedModels(models)
-        if !unpriced.isEmpty {
+        if !unpriced.isEmpty && unpriced.allSatisfy({ RoutedEstimate.unresolved($0.name) }) {
+            unresolvedRouteNote
+        } else if !unpriced.isEmpty {
             Text(L("≈成本未计入没有公开价的模型：%@",
                    unpriced.map { L10n.data($0.name) }.joined(separator: " · ")))
                 .font(.system(size: Theme.fontSize(9)))
@@ -3544,7 +3587,7 @@ struct PanelView: View {
                                             .padding(.horizontal, 4).padding(.vertical, 1)
                                             .background(Capsule().fill(Color.primary.opacity(0.06)))
                                     }
-                                    Text(String(format: "$%.2f", m.cost))
+                                    Text(RoutedEstimate.label(m.cost, unresolved: RoutedEstimate.unresolved(m.name)))
                                         .font(.system(size: Theme.fontSize(11.5), weight: .semibold, design: .monospaced))
                                         .foregroundStyle(Theme.tPrimary)
                                 }
@@ -3725,7 +3768,7 @@ struct PanelView: View {
     /// 同一窗口内沿用正常条色。
     func quotaRow(title: String, pct: Double, detail: String? = nil, reset: Int?,
                   tint: Color, stale: Bool = false, dimWhenStale: Bool = true,
-                         belowOne: Bool = false) -> some View {
+                  belowOne: Bool = false, remainingLabel: String? = nil) -> some View {
         let low = pct <= 15 && !stale
         let dimmed = stale && dimWhenStale
         let resetSinceReading = SubscriptionQuotaPresentation.hasResetSinceReading(
@@ -3744,7 +3787,7 @@ struct PanelView: View {
                         .font(.system(size: Theme.fontSize(11), weight: .semibold))
                         .foregroundStyle(Theme.tTertiary)
                 } else {
-                    Text(belowOne ? "<1%" : SubscriptionQuotaPresentation.remainingLabel(pct))
+                    Text(remainingLabel ?? (belowOne ? "<1%" : SubscriptionQuotaPresentation.remainingLabel(pct)))
                         .font(.system(size: Theme.fontSize(12), weight: .semibold, design: .monospaced))
                         .foregroundStyle(low ? AnyShapeStyle(.red)
                                              : AnyShapeStyle(dimmed ? Theme.tTertiary : Theme.tPrimary))
@@ -4300,6 +4343,16 @@ struct PanelView: View {
                 settingsRow(L("Grok Build 账号"), tint: Theme.cursor, isOn: $showCursor, lines: 2)
                 settingsRow("Grok Build CLI", tint: Theme.grok, isOn: $showGrok, lines: 2)
                 settingsRow("Zed", tint: Theme.zed, isOn: $showZed)
+                settingsRow("Kiro", tint: Theme.kiro, isOn: Binding(
+                    get: { showKiro },
+                    set: { enabled in
+                        kiroConfigError = !SyncManager.setProviderQuotaEnabled("kiro", enabled: enabled)
+                        guard !kiroConfigError else { return }
+                        showKiro = enabled
+                        store.refresh()
+                    }
+                ))
+                .help(L("通过已登录的 Kiro CLI 查询 /usage，每 10 分钟刷新一次。额度仅在本机显示。"))
                 settingsRow("Sub2API", tint: Theme.sub2api, isOn: $showSub2API)
                 settingsRow("z.ai / GLM", tint: Theme.zai, isOn: $showZai)
                 settingsRow("Grok Bot", tint: Theme.grokBot, isOn: $showGrokBot)
@@ -4330,6 +4383,14 @@ struct PanelView: View {
                 settingsRow("GitHub Copilot", tint: Theme.copilot, isOn: $showCopilot)
                 settingsRow("Devin", tint: Theme.devin, isOn: $showDevin)
                 settingsRow("MiniMax Code", tint: Theme.minimax, isOn: $showMiniMax)
+            }
+            if kiroConfigError {
+                Text(L("无法保存 Kiro 设置，请检查本机配置文件。")).foregroundStyle(.red)
+            } else if showKiro {
+                Text(L("通过已登录的 Kiro CLI 查询 /usage，每 10 分钟刷新一次。额度仅在本机显示。"))
+                    .font(.system(size: Theme.fontSize(9)))
+                    .foregroundStyle(Theme.tTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             settingsRow("Muse", tint: Theme.muse, isOn: Binding(
                 get: { showMuse },
@@ -4865,6 +4926,7 @@ struct PanelView: View {
             ("cursor", "showCursor", false),
             ("grok_bot", "grokBotQuotaEnabled", false),
             ("zed", "showZed", false),
+            ("kiro", "showKiro", false),
             ("sub2api", "showSub2API", false),
             ("zai", "showZai", false),
         ]
@@ -5656,7 +5718,7 @@ struct PanelView: View {
         ]
 
         if let json = try? JSONSerialization.jsonObject(with: result.stdoutData) as? [String: Any] {
-            let tools = ["claude", "codex", "gemini", "antigravity", "cursor", "zed",
+            let tools = ["claude", "codex", "gemini", "antigravity", "cursor", "zed", "kiro",
                          "sub2api", "zai", "grok", "grok_bot", "doubaowork", "qoder", "qoderwork", "qodercli",
                          "qodercli_cn", "hermes",
                          "zcode", "mimocode", "deveco", "openclaw", "pi", "workbuddy", "workbuddy_ai",
