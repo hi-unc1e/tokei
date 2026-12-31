@@ -72,6 +72,7 @@ export async function syncCollectorConfigOnLaunch(): Promise<void> {
     patch[configKey] = cardShown(visibleKey);
   }
   for (const [prefKey, configKey] of Object.entries(PRIVACY_CONFIG_KEYS)) {
+    if (prefKey === OPENCODE_GO_PREF) continue;
     patch[configKey] = getPref(prefKey, false);
   }
   patch.minimax_quota_enabled = cardShown("showMiniMax") && (await minimaxKeyStored());
