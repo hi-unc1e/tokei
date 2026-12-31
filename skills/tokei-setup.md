@@ -15,9 +15,9 @@
 
 ## 执行流程
 
-按以下步骤逐一检查和执行，已完成的步骤跳过：
+### 1. 确认同步范围
 
-### 步骤 1: 检查环境
+先说明会同步设备名、时间分布、模型、Token 用量、费用和部分额度汇总。新版会移除原始项目名、会话标识和错误文本，旧提交可能仍含历史信息。仅在用户愿意将这些数据放入指定的私有 Git 仓库后配置。不要打印令牌、日志正文或仓库凭据，也不要把个人访问令牌放在 URL 中。
 
 ```bash
 which git >/dev/null 2>&1 && echo "✅ git" || echo "❌ git"
@@ -54,70 +54,27 @@ git clone $(gh repo view tokei-sync --json sshUrl -q .sshUrl) ~/.tokei/sync
 git clone git@github.com:<用户名>/tokei-sync.git ~/.tokei/sync
 ```
 
-初始化并推送：
+- 首台设备使用专用私有仓库，初始化 README 并确认默认分支为 `main`。可由用户在 GitHub 创建，或在获准后执行 `gh repo create tokei-sync --private --add-readme`。用 `gh repo view OWNER/tokei-sync --json visibility,defaultBranchRef` 确认实际可见性和分支。
+- 已有设备使用用户指定的同一仓库，SSH 或 HTTPS 地址须与获取和推送地址都一致。不要把代码仓库用作数据仓库。若当前登录状态无法证明它是私有仓库，先由仓库所有者核实。
+
+### 3. 配置设备
+
+**Mac** 在 Tokei 设置中开启多设备同步，选择专用仓库目录。不需要另设定时任务。
+
+**远程 Linux** 确认 Git、Python 3、Bash 和 crontab 已安装，SSH Agent 或凭据管理器已可用。优先粘贴 Mac 设置中为这个仓库生成的命令。命令会用应用内的 SHA-256 校验采集器，并拒绝重定向。校验失败时，先核实版本，保留原有安装。
+
+若使用源码安装，从已核验的 Tokei 发布源码根目录执行下面的命令。替换仓库地址，给每台设备分配唯一名称。安装器默认每 30 分钟执行一次，并尝试首次同步。需要手动控制首次运行时加 `--no-initial-sync`。
 
 ```bash
-cd ~/.tokei/sync
-git add -A && git commit -m "init" && git push -u origin main
+bash install.sh --repo git@github.com:OWNER/PRIVATE-REPO.git --name my-server
 ```
 
-**场景 B — 加入已有仓库（其他设备已配好）：**
+### 4. 验证和维护
 
-询问用户仓库地址，然后：
-
-```bash
-git clone <仓库地址> ~/.tokei/sync
-```
-
-### 步骤 4: 写入本机配置
-
-```bash
-DEVICE_NAME=$(hostname -s)
-cat > ~/.tokei/config.json <<EOF
-{
-  "device_id": "$DEVICE_NAME",
-  "sync_dir": "~/.tokei/sync",
-  "auto_sync": false,
-  "sync_interval": 30
-}
-EOF
-echo "✅ 本机配置完成: $DEVICE_NAME"
-```
-
-### 步骤 5: 配置定时采集（Linux/远程服务器）
-
-Mac 端由 Tokei.app 负责采集，跳过此步。仅 Linux/远程服务器需要：
-
-```bash
-(crontab -l 2>/dev/null; echo '*/30 * * * * cd ~/.tokei/sync && python3 ~/.tokei/usage.30s.py --json >/dev/null && git pull -q && git add -A && git diff --cached --quiet || git commit -qm sync && git push -q') | crontab -
-echo "✅ crontab 已配置，每 30 分钟自动采集并同步"
-```
-
-### 步骤 6: 验证
-
-```bash
-# 立即采集一次
-cd ~/.tokei/sync && python3 ~/.tokei/usage.30s.py --json >/dev/null 2>&1
-
-# 检查生成的数据文件
-DEVICE_NAME=$(cat ~/.tokei/config.json | python3 -c 'import sys,json;print(json.load(sys.stdin)["device_id"])')
-[ -f ~/.tokei/sync/${DEVICE_NAME}.json ] && echo "✅ 数据文件已生成" || echo "❌ 数据文件未找到"
-
-# 推送
-cd ~/.tokei/sync && git add -A && git diff --cached --quiet || git commit -m "sync $DEVICE_NAME" && git push
-echo ""
-echo "═══ 完成 ═══"
-echo "  本机: $DEVICE_NAME"
-ls ~/.tokei/sync/*.json 2>/dev/null | while read f; do
-    name=$(basename "$f" .json)
-    echo "  📱 $name"
-done
-```
-
-### 步骤 7: 提示后续
-
-- **Mac 用户**：Tokei 菜单栏 → 设置 → 多设备同步 → 开启即可
-- **其他设备**：在新设备上重复步骤 1-6，clone 同一个仓库即可加入
+- 在 Tokei 的设备列表里核对新设备和刷新时间。Linux 可运行 `sh "$HOME/.tokei/tokei-sync.sh"` 完成一次同步。只核对本机快照文件名、提交结果和状态，不将原始快照粘贴到聊天中。
+- 若同步提示收发地址、采集器摘要不一致，先检查仓库归属与安装来源，确认后再从新版本重新安装。不要绕开校验或批量暂存目录。
+- 如果工作区里有额外改动，保留用户文件并查明来源。多设备共用一个仓库时，不能删除其他设备的提交。
+- 停用 Linux 同步时用 `crontab -e` 只移除 Tokei 的任务，保留本机账本和其他定时任务。
 
 ## 交互策略
 

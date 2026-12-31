@@ -106,9 +106,24 @@ private struct UpdatePill: View {
                         .font(.system(size: Theme.fontSize(10), weight: .bold))
                         .foregroundStyle(.white)
                 }
+                // A plain button otherwise only hits the thin ring and arrow.
+                // Keep the hit area stationary while the ring rotates.
+                .frame(width: 26, height: 26)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(Text(L("升级 %@", tag)))
             .tip(L("升级 %@", tag))
+        case .checking where updater.lastCheckUserInitiated:
+            ProgressView()
+                .controlSize(.small)
+                .frame(width: 26, height: 26)
+                .tip(L("正在检查"))
+        case .downloading(let p) where p <= 0:
+            ProgressView()
+                .controlSize(.small)
+                .frame(width: 26, height: 26)
+                .tip(L("下载中 %@%%", 0))
         case .downloading(let p):
             ZStack {
                 Circle()
@@ -142,8 +157,10 @@ private struct UpdatePill: View {
                     .font(.system(size: Theme.fontSize(11), weight: .medium))
                     .foregroundStyle(.red)
                     .frame(width: 26, height: 26)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(Text(L("重试")))
             .tip(L("重试"))
         default:
             EmptyView()
@@ -158,7 +175,6 @@ struct PanelView: View {
     private let measuring: Bool
     private let gridMeasurementCeiling: CGFloat?
     private let cardPrefixProbe: CardGridPrefixProbe?
-    private let measuringSettingsColumn: SettingsColumn?
     @State private var sel: RangeKey
     @State private var customDates = false
     @State private var claudeModelsOpen = false
@@ -202,6 +218,8 @@ struct PanelView: View {
     /// 离屏截图（--expand-models）时把按模型列表全部展开，方便检查明细行。
     static var expandModelsForShot = false
     @State private var mode: PanelMode
+    @State private var settingsCategory: SettingsCategory
+    @State private var cardQuery = ""
     @StateObject private var projectTrail = ProjectTrailStore()
     enum PanelMode: String { case cards, quotaHistory, dashboard, projects, settings }
     private let onOpenReview: ((Int) -> Void)?
@@ -211,7 +229,8 @@ struct PanelView: View {
     init(store: Store, layout: PanelLayoutContext = PanelLayoutContext(), scrollable: Bool = true,
          measuring range: RangeKey? = nil, mode: PanelMode? = nil,
          gridMeasurementCeiling: CGFloat? = nil, cardPrefixProbe: CardGridPrefixProbe? = nil,
-         settingsColumn: SettingsColumn? = nil, initialRange: RangeKey = .today,
+         initialRange: RangeKey = .today,
+         initialSettingsCategory: SettingsCategory = .general,
          onOpenReview: ((Int) -> Void)? = nil) {
         self.onOpenReview = onOpenReview
         self.store = store
@@ -220,9 +239,9 @@ struct PanelView: View {
         measuring = range != nil
         self.cardPrefixProbe = range == nil ? nil : cardPrefixProbe
         self.gridMeasurementCeiling = range == nil ? nil : gridMeasurementCeiling
-        measuringSettingsColumn = range == nil ? nil : settingsColumn
         _sel = State(initialValue: range ?? initialRange)
         _mode = State(initialValue: mode ?? Self.initialMode)
+        _settingsCategory = State(initialValue: initialSettingsCategory)
     }
 
     private enum ToolCardPresentation: Equatable {
@@ -358,7 +377,8 @@ struct PanelView: View {
     private var hasMultipleDevices: Bool { store.syncEnabled && !store.peers.isEmpty }
     private var useWide: Bool { visibleCount > 2 }
     private var panelWidth: CGFloat { useWide ? 640 : Theme.panelWidth }
-    private var settingsPanelWidth: CGFloat { 640 }
+    static let settingsWidth: CGFloat = 640
+    private var settingsPanelWidth: CGFloat { Self.settingsWidth }
     private var settingsColumnWidth: CGFloat {
         (settingsPanelWidth - Theme.outerPad * 2 - 11) / 2
     }
@@ -439,7 +459,12 @@ struct PanelView: View {
     var body: some View {
         let w = pageWidth(for: mode)
         Group {
-            if scrollable {
+            if mode == .settings {
+                settingsContent
+                    .id(appLanguage)
+                    .frame(width: w, height: scrollable ? maxPanelHeight : nil, alignment: .top)
+                    .environment(\.colorScheme, .dark)
+            } else if scrollable {
                 if mode == .projects {
                     projectPanelContent
                         .frame(width: w, height: projectPanelHeight)
@@ -499,6 +524,7 @@ struct PanelView: View {
         // 换到宽度不同的页面时，由 App 按新页面重新摆放弹窗（issue #105）。
         .onChange(of: mode) { next in
             customDates = false
+            if next != .settings { cardQuery = "" }
             layout.pageDidChange(next.rawValue, width: pageWidth(for: next))
         }
     }
@@ -534,8 +560,6 @@ struct PanelView: View {
                 DashboardView(store: store, measuring: measuring, onOpenStory: openWrappedStory)
             } else if mode == .projects {
                 ProjectTrailView(store: projectTrail, measuring: measuring)
-            } else if mode == .settings {
-                settingsContent
             } else {
                 if let year = storyReminder {
                     WrappedStoryBanner(year: year, estimate: reminderEstimate(year), onDismiss: {
@@ -830,17 +854,17 @@ struct PanelView: View {
             ToolCardItem(id: "zed", name: "Zed", visible: showZed, active: showZed,
                          tint: Theme.zed, presentation: .compactStatus,
                          content: AnyView(providerQuotaBlock(
-                            "Zed", quota: u.zed, tint: Theme.zed,
+                            "Zed", quota: u.zed, tint: Theme.zed, toolID: "zed",
                             setupHint: L("请先在 Zed 中登录 GitHub，再到设置的「Provider 额度」中授权读取登录态。")))),
             ToolCardItem(id: "kiro", name: "Kiro", visible: showKiro, active: showKiro,
                          tint: Theme.kiro, presentation: .compactStatus,
                          content: AnyView(providerQuotaBlock(
-                            "Kiro", quota: u.kiro, tint: Theme.kiro,
+                            "Kiro", quota: u.kiro, tint: Theme.kiro, toolID: "kiro",
                             setupHint: kiroQuotaHint(u.kiro.status)))),
             ToolCardItem(id: "sub2api", name: "Sub2API", visible: showSub2API, active: showSub2API,
                          tint: Theme.sub2api, presentation: .compactStatus,
                          content: AnyView(providerQuotaBlock(
-                            "Sub2API", quota: u.sub2api, tint: Theme.sub2api,
+                            "Sub2API", quota: u.sub2api, tint: Theme.sub2api, toolID: "sub2api",
                             setupHint: L("请在设置的「Provider 额度」中保存 Base URL 与 Group API Key。")))),
             ToolCardItem(id: "zai", name: "z.ai / GLM", visible: showZai,
                          active: u.zai.available || zaiUsage.totalTokens > 0,
@@ -876,7 +900,7 @@ struct PanelView: View {
                          active: u.doubaoWork.hasActivity, tint: Theme.doubaoWork,
                          content: AnyView(doubaoWorkBlock(u.doubaoWork.ranges.get(sel)))),
             ToolCardItem(id: "qoder", name: "Qoder Desktop", visible: showQoder,
-                         active: qr.calls > 0 || qr.in + qr.cached + qr.out > 0,
+                         active: qr.calls > 0 || qr.in + qr.cached + qr.out > 0 || u.qoder.billing?.ranges[sel.rawValue] != nil,
                          tint: Theme.qoder, content: AnyView(qoderIdeBlock(u.qoder, qr))),
             ToolCardItem(id: "qoderwork", name: "QoderWork", visible: showQoderWork,
                          active: qwr.calls > 0 || qwr.totalTokens > 0,
@@ -1581,7 +1605,7 @@ struct PanelView: View {
         let hasUsage = rangeData.totalTokens > 0 || rangeData.requests > 0
         let isBuild = toolID == "cursor"
         VStack(alignment: .leading, spacing: 11) {
-            cardHeadPlain(title, tint: tint, toolID: hasUsage ? toolID : nil, range: range)
+            cardHead(title, tint: tint, toolID: toolID, range: range, canCopy: hasUsage)
             if hasUsage {
                 providerTokenUsageContent(rangeData, modelsOpen: modelsOpen, tint: tint,
                     note: isBuild ? L("原 Cursor · 账号用量可能包含 CLI，单列统计") : nil)
@@ -2260,8 +2284,7 @@ struct PanelView: View {
         VStack(alignment: .leading, spacing: 11) {
             cardHead("Grok Bot", tint: Theme.grokBot,
                      sessions: r.sessions > 0 ? r.sessions : usage.sessions,
-                     toolID: (hasActivity || hasSelectedUsage) ? "grok-bot" : nil,
-                     range: displayedRange)
+                     toolID: "grok-bot", range: displayedRange, canCopy: hasActivity || hasSelectedUsage)
             if hasUsage {
                 if displayedRange != sel {
                     Text(L("%@暂无活动，显示%@最近记录", sel.label, displayedRange.label))
@@ -2612,7 +2635,7 @@ struct PanelView: View {
     @ViewBuilder
     func qwenWorkBlock(_ quota: QwenWorkQuota) -> some View {
         VStack(alignment: .leading, spacing: 11) {
-            cardHeadPlain(L("千问办公"), tint: Theme.qwenwork)
+            cardHead(L("千问办公"), tint: Theme.qwenwork, toolID: "qwenwork", canCopy: false)
 
             if quota.available || quota.remaining != nil || !quota.segments.isEmpty || quota.shared != nil {
                 if quota.exceeded {
@@ -2814,15 +2837,25 @@ struct PanelView: View {
         VStack(alignment: .leading, spacing: 11) {
             cardHeadPlain("Qoder Desktop", tint: Theme.qoder, toolID: "qoder")
             let total = r.in + r.cached + r.out
-            if r.calls > 0 || total > 0 {
+            let bill = q.billing?.ranges[sel.rawValue]
+            if r.calls > 0 || total > 0 || bill != nil {
                 if total > 0 {
                     CostHeadline(value: Fmt.human(total), caption: L("%@ 总量", sel.label), tint: Theme.qoder)
                 }
                 metricGrid({
-                    var items: [Metric] = [
-                        .init("terminal", L("模型调用"), "\(r.calls)"),
-                        .init("person.2", L("会话"), "\(r.sessions)"),
-                    ]
+                    var items: [Metric] = []
+                    if let billing = q.billing {
+                        let title = bill?.partial == true ? L("成员积分 · 部分") : L("成员积分")
+                        let value = bill.map { $0.credits > 0 && $0.credits < 0.01
+                            ? "<0.01" : Fmt.credits($0.credits) } ?? "—"
+                        let updated = billing.as_of.map { L("上次更新 %@", Fmt.reset($0)) } ?? L("更新时间未知")
+                        items.append(.init("circle.hexagongrid.fill", title, value,
+                            help: L("该成员所有设备的 IDE 实扣 Credits，不含 CLI。未结算或缺少账单时显示 —。") + "\n" + updated))
+                    }
+                    if r.calls > 0 || total > 0 {
+                        items.append(.init("terminal", L("模型调用"), "\(r.calls)"))
+                        items.append(.init("person.2", L("会话"), "\(r.sessions)"))
+                    }
                     if r.sub_agents > 0 {
                         items.append(.init("point.3.connected.trianglepath.dotted", L("子agent"), "\(r.sub_agents)"))
                     }
@@ -2846,6 +2879,9 @@ struct PanelView: View {
                     }
                     return items
                 }(), tint: Theme.qoder)
+                if let billing = q.billing, billing.stale, bill != nil {
+                    staleQuotaFootnote(updated: billing.as_of, help: L("该成员所有设备的 IDE 实扣 Credits，不含 CLI。未结算或缺少账单时显示 —。"))
+                }
                 if let model = q.model, !model.isEmpty {
                     modelBadge(model, tint: Theme.qoder)
                 }
@@ -3306,34 +3342,17 @@ struct PanelView: View {
 
     func cardHead(_ title: String, tint: Color, sessions: Int = 0, toolID: String? = nil,
                   range: RangeKey? = nil, canCopy: Bool = true) -> some View {
-        HStack(spacing: 7) {
-            ToolCardMarker(toolID: toolID, tint: tint)
-            Text(title).font(.system(size: Theme.fontSize(14), weight: .bold))
-            if sessions > 0 {
-                Text("\(sessions)")
-                    .font(.system(size: Theme.fontSize(10), weight: .bold, design: .rounded))
-                    .foregroundStyle(tint)
-                    .padding(.horizontal, 5).padding(.vertical, 1.5)
-                    .background(Capsule().fill(tint.opacity(0.12)))
-            }
-            Spacer()
+        HStack(spacing: 0) {
+            UsageCardHeading(title: title, tint: tint, sessions: sessions, toolID: toolID)
+            Spacer(minLength: 6)
             if canCopy, let toolID {
                 cardCopyButton(toolID: toolID, tint: tint, range: range)
             }
         }
     }
 
-    // 无命中环的卡头(Grok 无缓存命中数据)。
     func cardHeadPlain(_ title: String, tint: Color, toolID: String? = nil, range: RangeKey? = nil) -> some View {
-        HStack(spacing: 7) {
-            Circle().fill(tint.gradient).frame(width: 8, height: 8)
-                .shadow(color: tint.opacity(0.6), radius: 3)
-            Text(title).font(.system(size: Theme.fontSize(14), weight: .bold))
-            Spacer()
-            if let toolID {
-                cardCopyButton(toolID: toolID, tint: tint, range: range)
-            }
-        }
+        cardHead(title, tint: tint, toolID: toolID, range: range)
     }
 
     @ViewBuilder
@@ -3343,13 +3362,16 @@ struct PanelView: View {
             copySingleToolImage(id: toolID, range: range)
         } label: {
             Image(systemName: done ? "checkmark" : "photo.on.rectangle")
-                .font(.system(size: Theme.fontSize(10), weight: .semibold))
-                .foregroundStyle(done ? tint : Theme.tTertiary)
-                .frame(width: 22, height: 22)
-                .background(Circle().fill(Color.primary.opacity(done ? 0.10 : 0.06)))
-                .contentShape(Circle())
+                .font(.system(size: Theme.fontSize(11), weight: .medium))
+                .foregroundStyle(done ? tint : Theme.tSecondary)
+                .frame(width: 24, height: 24)
+                .background(RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(done ? tint.opacity(0.14) : Color.primary.opacity(0.055)))
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .fixedSize()
+        .accessibilityLabel(Text(done ? L("已复制图片") : L("复制此工具用量图")))
         .tip(done ? L("已复制图片") : L("复制此工具用量图"))
     }
 
@@ -3384,8 +3406,7 @@ struct PanelView: View {
                 .font(.system(size: Theme.fontSize(9))).foregroundStyle(Theme.tTertiary)
             Text(L("本会话 %@", name)).font(.system(size: Theme.fontSize(10))).foregroundStyle(Theme.tTertiary)
             Spacer()
-            Text(Fmt.human(total))
-                .font(.system(size: Theme.fontSize(10), weight: .medium, design: .monospaced))
+            CardNumber.text(Fmt.human(total), size: Theme.fontSize(10), weight: .medium)
                 .foregroundStyle(Theme.tSecondary)
         }
     }
@@ -3456,8 +3477,7 @@ struct PanelView: View {
                                 Spacer(minLength: 6)
                                 HStack(spacing: 6) {
                                     if total > 0 {
-                                        Text(Fmt.human(total))
-                                            .font(.system(size: Theme.fontSize(9.5), design: .monospaced))
+                                        CardNumber.text(Fmt.human(total), size: Theme.fontSize(9.5))
                                             .foregroundStyle(Theme.tSecondary)
                                     }
                                     if hit > 0 {
@@ -3576,8 +3596,7 @@ struct PanelView: View {
                                 }
                                 HStack(spacing: 6) {
                                     if m.total > 0 {
-                                        Text(Fmt.human(m.total))
-                                            .font(.system(size: Theme.fontSize(9.5), design: .monospaced))
+                                        CardNumber.text(Fmt.human(m.total), size: Theme.fontSize(9.5))
                                             .foregroundStyle(Theme.tSecondary)
                                     }
                                     if m.hit > 0 {
@@ -3952,28 +3971,21 @@ struct PanelView: View {
     var settingsContent: some View {
         VStack(alignment: .leading, spacing: 12) {
             settingsHeader
-
-            SettingsColumns(width: settingsColumnWidth, measuring: measuringSettingsColumn) {
-                VStack(alignment: .leading, spacing: 11) {
-                    settingsAgentsSection
-                    settingsProviderQuotaSection
-                    settingsDiagnosticsSection
-                    settingsPricingSection
+            SettingsNavigation(selection: $settingsCategory)
+            if scrollable {
+                ScrollView(.vertical, showsIndicators: false) {
+                    settingsPane
+                        .frame(maxWidth: .infinity, alignment: .topLeading)
+                        .padding(.bottom, 2)
                 }
-            } trailing: {
-                VStack(alignment: .leading, spacing: 11) {
-                    settingsAppearanceSection
-                    settingsMenuBarSection
-                    settingsUpdateSection
-                    settingsPrivacySection
-                    settingsSystemSection
-                    settingsAntigravityNotificationSection
-                    settingsReminderSection
-                    settingsSyncSection
-                    if !store.syncEnabled { settingsRemoteHintSection }
-                }
+                .id(settingsCategory)
+            } else {
+                settingsPane
+                    .fixedSize(horizontal: false, vertical: true)
             }
+            footer
         }
+        .padding(Theme.outerPad)
         .onAppear {
             guard !measuring, !Shot.isOffline else { return }
             Task { await loginItem.refreshInBackground() }
@@ -3991,6 +4003,52 @@ struct PanelView: View {
             let url = await Task.detached(priority: .utility) { Self.gitRemoteUrl(dir) }.value
             if !Task.isCancelled, syncDir == dir, store.syncEnabled { cachedRemoteUrl = url }
         }
+    }
+
+    @ViewBuilder private var settingsPane: some View {
+        switch settingsCategory {
+        case .general:
+            VStack(alignment: .leading, spacing: 11) {
+                settingsPair {
+                    settingsAppearanceSection
+                    settingsSystemSection
+                } trailing: {
+                    settingsReminderSection
+                    settingsAntigravityNotificationSection
+                }
+                settingsUpdateSection
+            }
+        case .cards:
+            settingsAgentsSection
+        case .menu:
+            settingsPair {
+                settingsMenuBarSection
+            } trailing: {
+                settingsMenuSourcesSection
+            }
+        case .privacy:
+            settingsPair {
+                settingsPrivacySection
+            } trailing: {
+                settingsProviderQuotaSection
+            }
+        case .data:
+            settingsPair {
+                settingsSyncSection
+                if !store.syncEnabled { settingsRemoteHintSection }
+            } trailing: {
+                settingsPricingSection
+                settingsDiagnosticsSection
+            }
+        }
+    }
+
+    private func settingsPair<A: View, B: View>(
+        @ViewBuilder _ leading: () -> A, @ViewBuilder trailing: () -> B
+    ) -> some View {
+        let left = VStack(alignment: .leading, spacing: 11, content: leading)
+        let right = VStack(alignment: .leading, spacing: 11, content: trailing)
+        return SettingsColumns(width: settingsColumnWidth, measuring: nil) { left } trailing: { right }
     }
 
     @MainActor
@@ -4061,7 +4119,12 @@ struct PanelView: View {
 
     private var menuBarQuotaHint: String {
         let selected = menuBarQuotaSelectedSources
-        if selected.isEmpty { return L("全部关闭，状态栏只留图标。") }
+        if selected.isEmpty {
+            return MenuBarQuotaSource.allCases.contains { menuBarQuotaBinding($0).wrappedValue }
+                ? L("已选择额度来源，暂时没有可显示的读数。")
+                : L("全部关闭，状态栏只留图标。")
+        }
+        guard menuBarDensity == MenuBarDensity.full.rawValue else { return "" }
         let shown = selected.prefix(2).map(\.label).joined(separator: " · ")
         if selected.count > 2 {
             let hidden = selected.dropFirst(2).map(\.label).joined(separator: "、")
@@ -4157,14 +4220,17 @@ struct PanelView: View {
                 }
             }
 
-            if menuBarContent == MenuBarContent.tokens.rawValue {
-                settingsStackedValue(L("用量来源")) {
-                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 7),
-                                        GridItem(.flexible(), spacing: 7)], spacing: 7) {
-                        ForEach(MenuBarTokenSource.allCases) { source in
-                            settingsRow(source.label, tint: source.themeColor,
-                                        isOn: menuBarTokenBinding(source))
-                        }
+        }
+    }
+
+    private var settingsMenuSourcesSection: some View {
+        let tokens = menuBarContent == MenuBarContent.tokens.rawValue
+        return settingsSection("line.3.horizontal.decrease.circle", tokens ? L("用量来源") : L("额度来源")) {
+            if tokens {
+                VStack(spacing: 6) {
+                    ForEach(MenuBarTokenSource.allCases) { source in
+                        settingsRow(source.label, tint: source.themeColor,
+                                    isOn: menuBarTokenBinding(source), toolID: source.rawValue)
                     }
                 }
                 Text(L("双用量按顺序显示前两项，单用量显示用量最大的工具。鼠标悬停可看工具、范围和精确 Token 数；全部关闭时只留图标。"))
@@ -4183,34 +4249,36 @@ struct PanelView: View {
                 }
             } else {
                 let sources = MenuBarQuotaSource.settingsSources(in: store.usage)
-                settingsStackedValue(L("额度来源")) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 7),
-                                            GridItem(.flexible(), spacing: 7)], spacing: 7) {
-                            ForEach(sources.filter { $0.antigravityWindowID == nil }) { source in
-                                settingsRow(source.label, tint: source.themeColor,
-                                            isOn: menuBarQuotaBinding(source))
-                            }
+                VStack(alignment: .leading, spacing: 10) {
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 7),
+                                        GridItem(.flexible(), spacing: 7)], spacing: 7) {
+                        ForEach(sources.filter { $0.antigravityWindowID == nil }) { source in
+                            settingsRow(source.label, tint: source.themeColor,
+                                        isOn: menuBarQuotaBinding(source), toolID: source.productID)
                         }
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("Antigravity")
-                                .font(.system(size: Theme.fontSize(10), weight: .semibold))
-                                .foregroundStyle(Theme.tSecondary)
-                                .accessibilityAddTraits(.isHeader)
-                            ForEach(sources.filter { $0.antigravityWindowID != nil }) { source in
-                                settingsRow(source.settingsLabel, tint: source.themeColor,
-                                            isOn: menuBarQuotaBinding(source), accessibilityLabel: source.label)
-                            }
+                    }
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Antigravity")
+                            .font(.system(size: Theme.fontSize(10), weight: .semibold))
+                            .foregroundStyle(Theme.tSecondary)
+                            .accessibilityAddTraits(.isHeader)
+                        ForEach(sources.filter { $0.antigravityWindowID != nil }) { source in
+                            settingsRow(source.settingsLabel, tint: source.themeColor,
+                                        isOn: menuBarQuotaBinding(source), toolID: source.productID,
+                                        accessibilityLabel: source.label)
                         }
                     }
                 }
 
-                Text(menuBarQuotaHint)
-                    .font(.system(size: Theme.fontSize(9), weight: .medium))
-                    .foregroundStyle(Theme.tSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                let hint = menuBarQuotaHint
+                if !hint.isEmpty {
+                    Text(hint)
+                        .font(.system(size: Theme.fontSize(9), weight: .medium))
+                        .foregroundStyle(Theme.tSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
 
-                Text(L("只影响状态栏剩余额度，与「显示卡片」无关。每项都是一个具体窗口：5h 是滚动的 5 小时窗口，周是本周配额。双额度按上面的顺序取前两项，单额度只显示剩得最少的那项。「符号」「圆点」两种样式会用沙漏标 5h、横块标周；其余样式只有数字，鼠标放到状态栏上能看到窗口全名。勾了但你的账号没有这个窗口，状态栏会跳过它；读数过期时照常显示上次的数字（变淡），窗口已重置、还没读到新数时显示「—」。"))
+                Text(L("双额度按顺序显示前两项，单额度显示剩余最少的一项。悬停可查看完整名称。过期读数变淡，重置后等待读数时显示「—」。"))
                     .font(.system(size: Theme.fontSize(8.5)))
                     .foregroundStyle(Theme.tTertiary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -4332,67 +4400,55 @@ struct PanelView: View {
         }
     }
 
-    var settingsAgentsSection: some View {
-        settingsSection("square.grid.2x2", L("显示卡片")) {
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 7),
-                                GridItem(.flexible(), spacing: 7)], spacing: 7) {
-                settingsRow("Claude", tint: Theme.claude, isOn: $showClaude)
-                settingsRow("Codex", tint: Theme.codex, isOn: $showCodex)
-                settingsRow("Skydive", tint: Theme.skydive, isOn: $showSkydive)
-                settingsRow("Gemini / Antigravity", tint: Theme.gemini, isOn: $showGemini)
-                settingsRow(L("Grok Build 账号"), tint: Theme.cursor, isOn: $showCursor, lines: 2)
-                settingsRow("Grok Build CLI", tint: Theme.grok, isOn: $showGrok, lines: 2)
-                settingsRow("Zed", tint: Theme.zed, isOn: $showZed)
-                settingsRow("Kiro", tint: Theme.kiro, isOn: Binding(
-                    get: { showKiro },
-                    set: { enabled in
-                        kiroConfigError = !SyncManager.setProviderQuotaEnabled("kiro", enabled: enabled)
-                        guard !kiroConfigError else { return }
-                        showKiro = enabled
-                        store.refresh()
-                    }
-                ))
-                .help(L("通过已登录的 Kiro CLI 查询 /usage，每 10 分钟刷新一次。额度仅在本机显示。"))
-                settingsRow("Sub2API", tint: Theme.sub2api, isOn: $showSub2API)
-                settingsRow("z.ai / GLM", tint: Theme.zai, isOn: $showZai)
-                settingsRow("Grok Bot", tint: Theme.grokBot, isOn: $showGrokBot)
-                settingsRow("Doubao Work", tint: Theme.doubaoWork, isOn: $showDoubaoWork)
-                settingsRow("Qoder Desktop", tint: Theme.qoder, isOn: $showQoder)
-                settingsRow("QoderWork", tint: Theme.qoderwork, isOn: $showQoderWork)
-                settingsRow("Qoder CLI", tint: Theme.qodercli, isOn: $showQoderCli)
-                settingsRow("Qoder CN", tint: Theme.qodercliCN, isOn: $showQoderCliCN)
-                settingsRow("Hermes", tint: Theme.hermes, isOn: $showHermes)
-                settingsRow("ZCode", tint: Theme.zcode, isOn: $showZcode)
-                settingsRow("MiMoCode", tint: Theme.mimocode, isOn: $showMimoCode)
-                settingsRow("DevEco Code", tint: Theme.deveco, isOn: $showDevEcoCode)
-                settingsRow("OpenClaw", tint: Theme.openclaw, isOn: $showOpenClaw)
-                settingsRow("Pi", tint: Theme.pi, isOn: $showPi)
-                settingsRow("Prime Agent", tint: Theme.primeAgent, isOn: $showPrimeAgent)
-                settingsRow("WorkBuddy", tint: Theme.workbuddy, isOn: $showWorkBuddy)
-                settingsRow("WorkBuddy Intl.", tint: Theme.workbuddyAI, isOn: $showWorkBuddyAI)
-                settingsRow("CodeBuddy", tint: Theme.codebuddy, isOn: $showCodeBuddy)
-                settingsRow("DeepSeek Harness", tint: Theme.deepseekHarness, isOn: $showDeepSeekHarness)
-                settingsRow("OpenCode", tint: Theme.opencode, isOn: $showOpenCode)
-                settingsRow("Qwen Code", tint: Theme.qwencode, isOn: $showQwenCode)
-                settingsRow(L("千问办公"), tint: Theme.qwenwork, isOn: $showQwenWork)
-                settingsRow("Kimi Code", tint: Theme.kimicode, isOn: $showKimiCode)
-                settingsRow("Muse Code", tint: Theme.musecode, isOn: $showMuseCode)
-                settingsRow("Command Code", tint: Theme.cmdcode, isOn: $showCmdCode)
-                settingsRow("Reasonix", tint: Theme.reasonix, isOn: $showReasonix)
-                settingsRow("TRAE Code CLI", tint: Theme.traeCLI, isOn: $showTraeCLI)
-                settingsRow("GitHub Copilot", tint: Theme.copilot, isOn: $showCopilot)
-                settingsRow("Devin", tint: Theme.devin, isOn: $showDevin)
-                settingsRow("MiniMax Code", tint: Theme.minimax, isOn: $showMiniMax)
-            }
-            if kiroConfigError {
-                Text(L("无法保存 Kiro 设置，请检查本机配置文件。")).foregroundStyle(.red)
-            } else if showKiro {
-                Text(L("通过已登录的 Kiro CLI 查询 /usage，每 10 分钟刷新一次。额度仅在本机显示。"))
-                    .font(.system(size: Theme.fontSize(9)))
-                    .foregroundStyle(Theme.tTertiary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            settingsRow("Muse", tint: Theme.muse, isOn: Binding(
+    private var cardPreferences: [CardPreference] {
+        [
+            CardPreference("claude", "Claude", Theme.claude, $showClaude),
+            CardPreference("codex", "Codex", Theme.codex, $showCodex),
+            CardPreference("skydive", "Skydive", Theme.skydive, $showSkydive),
+            CardPreference("gemini", "Gemini / Antigravity", Theme.gemini, $showGemini),
+            CardPreference("cursor", L("Grok Build 账号"), Theme.cursor, $showCursor),
+            CardPreference("grok", "Grok Build CLI", Theme.grok, $showGrok),
+            CardPreference("zed", "Zed", Theme.zed, $showZed),
+            CardPreference("kiro", "Kiro", Theme.kiro, Binding(
+                get: { showKiro },
+                set: { enabled in
+                    kiroConfigError = !SyncManager.setProviderQuotaEnabled("kiro", enabled: enabled)
+                    guard !kiroConfigError else { return }
+                    showKiro = enabled
+                    store.refresh()
+                }
+            )),
+            CardPreference("sub2api", "Sub2API", Theme.sub2api, $showSub2API),
+            CardPreference("zai", "z.ai / GLM", Theme.zai, $showZai),
+            CardPreference("grok-bot", "Grok Bot", Theme.grokBot, $showGrokBot),
+            CardPreference("doubaowork", "Doubao Work", Theme.doubaoWork, $showDoubaoWork),
+            CardPreference("qoder", "Qoder Desktop", Theme.qoder, $showQoder),
+            CardPreference("qoderwork", "QoderWork", Theme.qoderwork, $showQoderWork),
+            CardPreference("qodercli", "Qoder CLI", Theme.qodercli, $showQoderCli),
+            CardPreference("qodercli_cn", "Qoder CN", Theme.qodercliCN, $showQoderCliCN),
+            CardPreference("hermes", "Hermes", Theme.hermes, $showHermes),
+            CardPreference("zcode", "ZCode", Theme.zcode, $showZcode),
+            CardPreference("mimocode", "MiMoCode", Theme.mimocode, $showMimoCode),
+            CardPreference("deveco", "DevEco Code", Theme.deveco, $showDevEcoCode),
+            CardPreference("openclaw", "OpenClaw", Theme.openclaw, $showOpenClaw),
+            CardPreference("pi", "Pi", Theme.pi, $showPi),
+            CardPreference("prime_agent", "Prime Agent", Theme.primeAgent, $showPrimeAgent),
+            CardPreference("workbuddy", "WorkBuddy", Theme.workbuddy, $showWorkBuddy),
+            CardPreference("workbuddy-ai", "WorkBuddy Intl.", Theme.workbuddyAI, $showWorkBuddyAI),
+            CardPreference("codebuddy", "CodeBuddy", Theme.codebuddy, $showCodeBuddy),
+            CardPreference("deepseek_harness", "DeepSeek Harness", Theme.deepseekHarness, $showDeepSeekHarness),
+            CardPreference("opencode", "OpenCode", Theme.opencode, $showOpenCode),
+            CardPreference("qwencode", "Qwen Code", Theme.qwencode, $showQwenCode),
+            CardPreference("qwenwork", L("千问办公"), Theme.qwenwork, $showQwenWork),
+            CardPreference("kimicode", "Kimi Code", Theme.kimicode, $showKimiCode),
+            CardPreference("musecode", "Muse Code", Theme.musecode, $showMuseCode),
+            CardPreference("cmdcode", "Command Code", Theme.cmdcode, $showCmdCode),
+            CardPreference("reasonix", "Reasonix", Theme.reasonix, $showReasonix),
+            CardPreference("trae_cli", "TRAE Code CLI", Theme.traeCLI, $showTraeCLI),
+            CardPreference("copilot", "GitHub Copilot", Theme.copilot, $showCopilot),
+            CardPreference("devin", "Devin", Theme.devin, $showDevin),
+            CardPreference("minimax", "MiniMax Code", Theme.minimax, $showMiniMax),
+            CardPreference("muse", "Muse", Theme.muse, Binding(
                 get: { showMuse },
                 set: { enabled in
                     museConfigError = !SyncManager.setMuseEnabled(enabled)
@@ -4400,14 +4456,44 @@ struct PanelView: View {
                     showMuse = enabled
                     store.refresh()
                 }
-            ))
-            if showMuse {
+            )),
+        ]
+    }
+
+    var settingsAgentsSection: some View {
+        let query = cardQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matches = cardPreferences.filter { $0.matches(query) }
+        return settingsSection("square.grid.2x2", L("显示卡片")) {
+            CardPreferenceSearch(text: $cardQuery)
+            if matches.isEmpty {
+                Text(L("未找到匹配的工具"))
+                    .font(.system(size: Theme.fontSize(12)))
+                    .foregroundStyle(Theme.tSecondary)
+                    .padding(.vertical, 24)
+            } else {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 7), count: 3), spacing: 7) {
+                    ForEach(matches) { tool in
+                        settingsRow(tool.name, tint: tool.tint, isOn: tool.isOn, toolID: tool.id)
+                    }
+                }
+            }
+            if kiroConfigError {
+                Text(L("无法保存 Kiro 设置，请检查本机配置文件。")).foregroundStyle(.red)
+            } else if showKiro && matches.contains(where: { $0.id == "kiro" }) {
+                Text(L("通过已登录的 Kiro CLI 查询 /usage，每 10 分钟刷新一次。额度仅在本机显示。"))
+                    .font(.system(size: Theme.fontSize(9)))
+                    .foregroundStyle(Theme.tTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if showMuse && matches.contains(where: { $0.id == "muse" }) {
                 MuseUsageHint(enabled: store.localUsage?.muse.usage_off == false)
             }
             if museConfigError {
                 Text(L("无法保存 Muse 设置，请检查本机配置文件。")).foregroundStyle(.red)
             }
-            SessionDirectorySettings { store.refresh() }
+            if query.isEmpty {
+                SessionDirectorySettings { store.refresh() }
+            }
         }
         .onChange(of: showQoder) { enabled in
             Self.setQoderIdeEnabled(enabled)
@@ -5320,21 +5406,15 @@ struct PanelView: View {
                     .foregroundStyle(Theme.claude)
             }
             .frame(width: 30, height: 30)
-            VStack(alignment: .leading, spacing: 1) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(L("设置"))
-                        .font(.system(size: Theme.fontSize(15), weight: .bold, design: .rounded))
-                        .foregroundStyle(Theme.tPrimary)
-                    Text("\(Updater.releaseTag) · \(Self.buildVersion)")
-                        .font(.system(size: Theme.fontSize(9), design: .monospaced))
-                        .foregroundStyle(Theme.tTertiary)
-                    headerUpdateControl
-                }
-                Text(L("显示、同步和诊断"))
-                    .font(.system(size: Theme.fontSize(9.5)))
-                    .foregroundStyle(Theme.tTertiary)
-            }
-            Spacer()
+            Text(L("设置"))
+                .font(.system(size: Theme.fontSize(16), weight: .bold, design: .rounded))
+                .foregroundStyle(Theme.tPrimary)
+            Text(Updater.releaseTag)
+                .font(.system(size: Theme.fontSize(10), weight: .medium, design: .monospaced))
+                .foregroundStyle(Theme.tSecondary)
+                .help(Self.buildVersion)
+            Spacer(minLength: 0)
+            if settingsCategory != .general { headerUpdateControl }
             Button {
                 NSWorkspace.shared.open(URL(string: "https://github.com/cclank/tokei")!)
             } label: {
@@ -5427,27 +5507,27 @@ struct PanelView: View {
     }
 
     func settingsSection<C: View>(_ icon: String, _ title: String, @ViewBuilder content: () -> C) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
                 Image(systemName: icon)
                     .font(.system(size: Theme.fontSize(10), weight: .bold))
                     .foregroundStyle(Theme.claude.opacity(0.95))
                     .frame(width: 20, height: 20)
-                    .background(Circle().fill(Theme.claude.opacity(0.10)))
+                    .accessibilityHidden(true)
                 Text(title)
-                    .font(.system(size: Theme.fontSize(12), weight: .semibold))
-                    .foregroundStyle(Theme.tSecondary)
+                    .font(.system(size: Theme.fontSize(12.5), weight: .semibold, design: .rounded))
+                    .foregroundStyle(Theme.tPrimary)
             }
-            VStack(spacing: 6) { content() }
+            VStack(spacing: 8) { content() }
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(10)
+        .padding(12)
         .background(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(Color.black.opacity(0.16))
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color.black.opacity(0.12))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
                         .strokeBorder(Color.white.opacity(0.06), lineWidth: 0.7)
                 )
         )
@@ -5528,11 +5608,11 @@ struct PanelView: View {
             .padding(5)
             .background(
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(selected ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.04))
+                    .fill(selected ? Theme.claude.opacity(0.12) : Color.primary.opacity(0.04))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .strokeBorder(selected ? Color.accentColor : Color.clear, lineWidth: 1.2)
+                    .strokeBorder(selected ? Theme.claude.opacity(0.72) : Color.clear, lineWidth: 1)
             )
             .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
         }
@@ -5695,7 +5775,7 @@ struct PanelView: View {
         debugOutput = "running..."
         debugExpanded = false
         DispatchQueue.global(qos: .utility).async {
-            let result = DataLoader.runScriptRaw(args: ["--json"], timeout: 8)
+            let result = DataLoader.runScriptRaw(args: ["--json", "--no-sync-snapshot", "--local-only"], timeout: 8)
             let report = Self.formatDiagnostics(result)
             DispatchQueue.main.async {
                 debugRunning = false
@@ -5710,7 +5790,7 @@ struct PanelView: View {
         let exists = fm.fileExists(atPath: script)
         let size = ((try? fm.attributesOfItem(atPath: script)[.size] as? NSNumber)?.intValue) ?? 0
         var lines = [
-            "script: \(script)",
+            "script: usage.30s.py",
             "exists: \(exists) size: \(size)B",
             String(format: "exit: %d timeout: %@ elapsed: %.2fs",
                    result.exitCode, result.timedOut ? "yes" : "no", result.elapsed),
@@ -5718,7 +5798,7 @@ struct PanelView: View {
         ]
 
         if let json = try? JSONSerialization.jsonObject(with: result.stdoutData) as? [String: Any] {
-            let tools = ["claude", "codex", "gemini", "antigravity", "cursor", "zed", "kiro",
+            let known = ["claude", "codex", "gemini", "antigravity", "cursor", "zed", "kiro",
                          "sub2api", "zai", "grok", "grok_bot", "doubaowork", "qoder", "qoderwork", "qodercli",
                          "qodercli_cn", "hermes",
                          "zcode", "mimocode", "deveco", "openclaw", "pi", "workbuddy", "workbuddy_ai",
@@ -5726,29 +5806,19 @@ struct PanelView: View {
                          "deepseek_harness",
                          "opencode", "qwencode", "qwenwork", "kimicode", "muse", "musecode", "cmdcode", "reasonix", "trae_cli", "copilot", "prime_agent",
                          "devin", "minimax"]
-                .filter { json[$0] != nil }
-                .joined(separator: ",")
+            let tools = known.filter { json[$0] != nil }.joined(separator: ",")
             lines.append("json: ok tools: \(tools)")
-            if let pricing = json["_pricing"] as? [String: Any] {
-                lines.append("pricing: \(pricing["count"] ?? "?") \(pricing["updated_at"] ?? "")")
+            if let pricing = json["_pricing"] as? [String: Any], let count = pricing["count"] as? Int {
+                lines.append("pricing: \(count)")
             }
             if let errors = json["_errors"] as? [String: Any], !errors.isEmpty {
-                lines.append("errors:")
-                for key in errors.keys.sorted() {
-                    lines.append("- \(key): \(errors[key] ?? "")")
-                }
+                let affected = known.filter { errors[$0] != nil || errors[$0 + "_quota"] != nil }
+                lines.append("errors: \(errors.count) \(affected.joined(separator: ","))")
             } else {
                 lines.append("errors: none")
             }
-        } else if let output = String(data: result.stdoutData, encoding: .utf8),
-                  !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        } else if !result.stdoutData.isEmpty {
             lines.append("json: invalid")
-            lines.append(String(output.prefix(600)))
-        }
-
-        if !result.stderr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            lines.append("stderr:")
-            lines.append(result.stderr.prefix(600).description)
         }
         return lines.joined(separator: "\n")
     }
@@ -5763,18 +5833,12 @@ struct PanelView: View {
 
     nonisolated static func gitRemoteUrl(_ dir: String) -> String {
         let expanded = (dir as NSString).expandingTildeInPath
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-        proc.arguments = ["-C", expanded, "remote", "get-url", "origin"]
-        let pipe = Pipe()
-        proc.standardOutput = pipe
-        proc.standardError = FileHandle.nullDevice
-        do { try proc.run() } catch { return L("<未配置 git remote>") }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        proc.waitUntilExit()
-        let url = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return url.isEmpty ? L("<未配置 git remote>") : url
+        guard let url = SyncManager.configuredRemote(in: expanded),
+              LinuxSyncSetup.shareableRemote(url) else { return L("<未配置 git remote>") }
+        return url
     }
+
+    private static let linuxInstaller = LinuxSyncSetup(resources: Bundle.main.resourceURL)
 
     func linuxSetupCommand(remote: String) -> String {
         let quotedRemote = ShellEscaping.singleQuoted(remote)
@@ -6333,20 +6397,19 @@ struct PanelView: View {
         }
     }
 
-    func settingsRow(_ name: String, tint: Color, isOn: Binding<Bool>,
-                     accessibilityLabel: String? = nil, lines: Int = 1) -> some View {
+    func settingsRow(_ name: String, tint: Color, isOn: Binding<Bool>, toolID: String,
+                     accessibilityLabel: String? = nil) -> some View {
         HStack(spacing: 6) {
-            Circle().fill(tint.gradient).frame(width: 6, height: 6)
-                .shadow(color: tint.opacity(0.4), radius: 2)
+            ToolCardMarker(toolID: toolID, tint: tint, size: 14)
             Text(name)
                 .font(.system(size: Theme.fontSize(11), weight: .medium))
                 .foregroundStyle(Theme.tPrimary)
-                .lineLimit(lines)
-                .minimumScaleFactor(0.72)
+                .lineLimit(2)
+                .minimumScaleFactor(0.88)
                 .allowsTightening(true)
-                .layoutPriority(1)
+                .fixedSize(horizontal: false, vertical: true)
                 .accessibilityHidden(true)
-            Spacer(minLength: 4)
+            Spacer(minLength: 0)
             Toggle(accessibilityLabel ?? name, isOn: isOn)
                 .toggleStyle(.switch)
                 .controlSize(.mini)
@@ -6354,10 +6417,10 @@ struct PanelView: View {
                 .fixedSize()
         }
         .padding(.horizontal, 8)
-        .frame(height: 34)
+        .frame(minHeight: 38)
         .background(
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .fill(Color.primary.opacity(0.04))
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.primary.opacity(0.045))
         )
     }
 }

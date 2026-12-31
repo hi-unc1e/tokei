@@ -69,8 +69,10 @@
 "Grok 网页聊天" = "Chat web Grok";
 "Kimi Code 本地登录态" = "Session locale Kimi Code";
 "Tokei 只读查询额度。登录过期时，请在 Kimi Code CLI 中恢复登录。" = "Tokei consulte uniquement le quota. Si la session a expiré, reconnectez-vous dans Kimi Code CLI.";
-"Kimi 订阅" = "Abonnement Kimi";
+"Kimi 订阅" = "Forfait Kimi";
 "Provider 额度" = "Quota Provider";
+"清除 MiniMax 密钥" = "Effacer la clé MiniMax";
+"Token 统计读本机数据，无需配置。填入 Token Plan 的 Key（sk-cp-…）后才会联网查询 5 小时与周额度；中国区与国际区自动识别。" = "Tokei lit les tokens sur cet appareil sans configuration. Seule la saisie d’une clé Token Plan (sk-cp-…) active la consultation en ligne des quotas sur 5 h et par semaine. La région (Chine ou monde) est détectée automatiquement.";
 "Reserve 剩余" = "Réserve restante";
 "Sub2API URL 仅支持 HTTPS 或本机 HTTP" = "L'URL Sub2API supporte uniquement HTTPS ou HTTP local";
 "Tokei · 知度" = "Tokei · Utilisation IA";
@@ -160,7 +162,6 @@
 "取消置顶" = "Détacher";
 "另一台 Mac" = "Autre Mac";
 "另一同步任务正在运行" = "Une autre tâche de synchronisation est en cours";
-"只影响状态栏剩余额度，与「显示卡片」无关。每项都是一个具体窗口：5h 是滚动的 5 小时窗口，周是本周配额。双额度按上面的顺序取前两项，单额度只显示剩得最少的那项。「符号」「圆点」两种样式会用沙漏标 5h、横块标周；其余样式只有数字，鼠标放到状态栏上能看到窗口全名。勾了但你的账号没有这个窗口，状态栏会跳过它；读数过期时照常显示上次的数字（变淡），窗口已重置、还没读到新数时显示「—」。" = "Affecte uniquement l'affichage du quota restant dans la barre des menus, sans lien avec « Afficher les cartes ». Chaque élément correspond à une fenêtre spécifique : 5h est une fenêtre glissante de 5 heures, hebdo est le quota de la semaine. Le double quota prend les deux premiers dans l'ordre ; le quota unique affiche le plus bas. Les styles « Symbole » et « Point » utilisent un sablier pour 5h et une barre pour hebdo ; les autres n'affichent que des chiffres. Survolez la barre pour voir le nom complet. Les éléments cochés sans cette fenêtre sur votre compte sont ignorés ; une lecture expirée affiche toujours le dernier chiffre (atténué), et une fenêtre réinitialisée sans nouvelle lecture affiche « — ».";
 "合成" = "Synthétique";
 "合计" = "Total";
 "合计 %@" = "Total %@";
@@ -174,6 +175,9 @@
 "同步目录不存在" = "Le répertoire de synchronisation n'existe pas";
 "同步目录不是普通 Git 仓库：%@" = "Le répertoire de synchronisation n'est pas un dépôt Git normal : %@";
 "同步配置不可用" = "Configuration de synchronisation indisponible";
+"无法核对同步地址" = "Impossible de vérifier l’adresse de synchronisation";
+"无法核对推送地址" = "Impossible de vérifier l’adresse d’envoi";
+"远端地址与本地配置不一致，已停止同步" = "Synchronisation arrêtée. L’adresse distante ne correspond pas à la configuration locale.";
 "同步配置保存失败" = "Échec de l'enregistrement de la configuration de synchronisation";
 "同步配置缺失或无法解析" = "Configuration de synchronisation manquante ou illisible";
 "启动安装程序失败" = "Échec du lancement du programme d'installation";
@@ -301,7 +305,6 @@
 "星轨" = "Traces d'étoiles";
 "昨天" = "Hier";
 "昨日" = "Hier";
-"显示、同步和诊断" = "Affichage, synchronisation et diagnostics";
 "显示卡片" = "Afficher les cartes";
 "暂无数据" = "Aucune donnée";
 "暂未获取到额度数据" = "Aucune donnée de quota pour l'instant";
@@ -1036,3 +1039,21 @@
 "暂时无法获取 Kiro 额度，稍后会自动重试。" = "Crédits Kiro indisponibles. Tokei réessaiera bientôt.";
 "无法保存 Kiro 设置，请检查本机配置文件。" = "Impossible d’enregistrer les réglages Kiro. Vérifiez le fichier de configuration local.";
 "通过已登录的 Kiro CLI 查询 /usage，每 10 分钟刷新一次。额度仅在本机显示。" = "Consulte /usage dans votre session Kiro CLI toutes les 10 minutes. Le solde reste sur cet appareil.";
+"成员积分" = "Crédits membre";
+"成员积分 · 部分" = "Crédits · Partiel";
+"该成员所有设备的 IDE 实扣 Credits，不含 CLI。未结算或缺少账单时显示 —。" = "Crédits IDE facturés sur tous les appareils du membre, hors CLI. Un tiret indique une facture en attente ou indisponible.";
+
+// Settings
+"通用" = "Général";
+"卡片" = "Cartes";
+"数据与同步" = "Données et synchro";
+"产品图标" = "Icônes des produits";
+"搜索工具" = "Rechercher un outil";
+"清除搜索" = "Effacer la recherche";
+"未找到匹配的工具" = "Aucun outil trouvé";
+"双额度按顺序显示前两项，单额度显示剩余最少的一项。悬停可查看完整名称。过期读数变淡，重置后等待读数时显示「—」。" = "Le mode double affiche les deux premiers quotas. Le mode simple affiche le quota restant le plus bas. Survolez la barre pour voir les noms complets. Les données anciennes s’estompent. Un tiret apparaît après réinitialisation, en attendant la prochaine mesure.";
+"诊断与价格" = "Diagnostic et tarifs";
+"托盘" = "Zone";
+"隐私" = "Accès";
+"维护" = "Outils";
+"已选择额度来源，暂时没有可显示的读数。" = "Sources sélectionnées. Aucune mesure disponible pour le moment.";
