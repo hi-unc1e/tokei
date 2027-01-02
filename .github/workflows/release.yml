@@ -1,18 +1,14 @@
 name: Release
 
-# 推送 v* 标签（或手动触发）时，在 GitHub 的 macOS runner 上编译 DMG 并发布到本仓库 Release。
-# 本地不需要 macOS 构建环境；发版流程：提升 Updater.swift 里的 releaseTag → 提交 → ./release.sh
+# One-off release retry. Build the original, already-tested tag, not the workflow branch.
 on:
-  push:
-    tags:
-      - 'v*'
   workflow_dispatch:
 
 permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-refs/tags/v1.0.69
   cancel-in-progress: false
 
 jobs:
@@ -24,10 +20,24 @@ jobs:
       # 稳定签名身份（TOKEI_CODESIGN_P12 / TOKEI_CODESIGN_PASSWORD 两个 secret 存在时启用）：
       # ad-hoc 签名每次构建指纹都不同，macOS 钥匙串 ACL 按签名身份记忆授权，
       # 会导致每次升级后读取 Keychain 凭据都重新弹授权框；固定证书后“始终允许”一次永久生效。
-      TOKEI_CODESIGN_IDENTITY: '-'
+      TOKEI_SKIP_DMG_STYLE: '1'
       TOKEI_LOCAL_BUILD: '0'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+        with:
+          ref: refs/tags/v1.0.69
+          persist-credentials: false
+
+      - name: Verify source and compile both architectures before importing the signing identity
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = e0cee551642b6b3f561c890928e7a912deada3cd
+          bash scripts/check_blacklist.sh
+          cd Tokei
+          for arch in arm64 x86_64; do
+            swift build -c release --arch "$arch" --scratch-path ".build/package-$arch" --jobs 2
+          done
 
       - name: Import stable codesigning identity
         env:
@@ -35,11 +45,12 @@ jobs:
           TOKEI_CODESIGN_PASSWORD: ${{ secrets.TOKEI_CODESIGN_PASSWORD }}
         run: |
           if [ -z "$TOKEI_CODESIGN_P12" ]; then
-            echo "未配置 TOKEI_CODESIGN_P12 secret，回退 ad-hoc 签名"
-            exit 0
+            echo "No stable release certificate; refusing to publish."
+            exit 1
           fi
           echo "${TOKEI_CODESIGN_P12}" | base64 --decode > /tmp/tokei-codesign.p12
           security create-keychain -p '' build.keychain
+          security set-keychain-settings -lut 600 build.keychain
           security unlock-keychain -p '' build.keychain
           security import /tmp/tokei-codesign.p12 -k build.keychain \
             -P "$TOKEI_CODESIGN_PASSWORD" -T /usr/bin/codesign
@@ -71,9 +82,16 @@ jobs:
           fi
 
       - name: Build app & DMG
+        timeout-minutes: 8
         run: |
+          set -euo pipefail
+          test "${{ steps.version.outputs.tag }}" = v1.0.69
           cd Tokei
           ./package.sh
+          codesign --verify --deep --strict -R='identifier "com.tokei.app" and certificate root = H"0951fde257a3b452ea6337d632313d81e89944f1"' Tokei.app
+          lipo Tokei.app/Contents/MacOS/Tokei -verify_arch arm64 x86_64
+          lipo Tokei.app/Contents/Helpers/TokeiGrokBotHelper -verify_arch arm64 x86_64
+          security lock-keychain build.keychain
 
       - name: Stage release assets
         run: |
@@ -91,48 +109,14 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
           SHA256: ${{ env.SHA256 }}
         run: |
-          # workflow_dispatch 时若标签不存在则先补打，保证 Release 始终挂在 v* 标签上。
-          # checkout 默认不拉 tags，先取一次再判断，避免误判后推送被远端已有 tag 拒绝。
-          git fetch --tags -q origin || true
-          if ! git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
-            git tag "$TAG"
-            git push origin "$TAG" || git fetch --tags -q origin || true
-          fi
-
-          NOTES="Tokei $TAG（本 fork 在 GitHub Actions 上构建）
-
-          - DMG: Tokei-$TAG.dmg
-          - SHA-256: \`$SHA256\`
-          - 安装：打开 DMG 拖入 Applications；首次如被 macOS 拦截，运行
-            \`sudo xattr -rd com.apple.quarantine /Applications/Tokei.app\`
-
-          应用内更新会检查本仓库（hi-unc1e/tokei）的 GitHub Releases。"
-          export NOTES
-
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" \
-              "Tokei/Tokei-$TAG.dmg" \
-              "Tokei/Tokei-$TAG.dmg.sha256" \
-              "Tokei/latest.json" \
-              "usage.30s.py" \
-              "pricing.json" \
-              "pricing_overrides.json" \
-              --clobber
-          else
-            gh release create "$TAG" \
-              "Tokei/Tokei-$TAG.dmg" \
-              "Tokei/Tokei-$TAG.dmg.sha256" \
-              "Tokei/latest.json" \
-              "usage.30s.py" \
-              "pricing.json" \
-              "pricing_overrides.json" \
-              --title "$TAG" \
-              --notes "$NOTES"
-          fi
-
-      - name: Release summary
-        run: |
-          echo "### 发布完成 ${{ steps.version.outputs.tag }}" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "- DMG SHA-256: \`${{ env.SHA256 }}\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Release: ${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ steps.version.outputs.tag }}" >> "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          test "$TAG" = v1.0.69
+          gh release create "$TAG" --verify-tag --latest \
+            "Tokei/Tokei-$TAG.dmg" \
+            "Tokei/Tokei-$TAG.dmg.sha256" \
+            "Tokei/latest.json" \
+            "usage.30s.py" \
+            "pricing.json" \
+            "pricing_overrides.json" \
+            --title "$TAG" \
+            --notes "Tokei $TAG for macOS (Apple Silicon / Intel). 应用内打开「版本与更新」检查并升级。DMG SHA-256: $SHA256"
